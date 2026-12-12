@@ -51,6 +51,6 @@ def check_access(game_pid):
     if own<game:
         if own==0x2000 and game==0x3000:
             return False, ("游戏为管理员权限，脚本为普通权限，自动操作已停止。"
-                           "请右键「数学打局与采集.cmd」选择「以管理员身份运行」。手动采集无需提权")
+                           "请右键「启动拍卖助手.cmd」选择「以管理员身份运行」。手动采集无需提权")
         return False, "脚本权限低于游戏，自动操作已停止，请在相同权限下运行"
     return True, "自动操作权限检查通过"

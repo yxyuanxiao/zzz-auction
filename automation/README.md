@@ -8,13 +8,11 @@
 
 | 入口 | 怎么启动 | 默认行为 |
 | --- | --- | --- |
-| 图形面板 | 双击 [启动估价面板.cmd](../启动估价面板.cmd) 或 [数学打局与采集.cmd](../数学打局与采集.cmd) | 两者打开同一窗口。首次手动打新贵场 1 局并采集，后续恢复上次设置，仍需手动点启动。 |
-| 交互式命令行 | `.\.venv\Scripts\python.exe -X utf8 start_collect.py` | 逐项输入数字。第一个问题直接回车关闭自动操作。开启后请特别核对「对局流程」。 |
+| 图形面板 | 双击 [启动拍卖助手.cmd](../启动拍卖助手.cmd) | 首次手动打新贵场 1 局并采集。以后恢复上次设置，仍需手动点启动。 |
+| 交互式命令行 | `.\.venv\Scripts\python.exe -X utf8 start_collect.py` | 逐项输入数字。全部回车沿用面板初始设置，不读取已保存的偏好。 |
 | 带参数的命令行 | `.\.venv\Scripts\python.exe -X utf8 -m automation` | 默认只读采集新贵场 1 局。`--play` 需要同时指定 `--max-bid`，自动匹配和转币各有独立开关。 |
 
-> **交互式命令行的转币风险**
->
-> 在 `start_collect.py` 中选择「自动操作」`2` 后，最后的「对局流程」直接回车会选 **2，自动匹配并将本局获拍的可选物品全部转币，无法撤回**。想自己选物，请明确输入 `3`。想自己匹配和结算，请输入 `1`。面板按名称选择，选项顺序与命令行编号不同。
+开启自动操作后，面板和交互脚本的初始流程都是**手动匹配**。`start_collect.py` 在「对局流程」直接回车会选 `1`。只有明确选择 `2` 才会全部转币，且无法撤回。面板会恢复上次选择，请按名称核对[匹配与连局](#匹配与连局)选项。
 
 ### 只读采集一局
 
@@ -39,7 +37,7 @@
 
 | 面板流程 | `start_collect.py` 流程编号 | 在 `--play --max-bid 金额` 后追加 | 需要你做什么 |
 | --- | --- | --- | --- |
-| 手动匹配（面板首次默认） | `1` | 无 | 自己匹配、准备、选物和返回大厅。开启自动操作后，助手仍可在局内点击。 |
+| 手动匹配（默认） | `1` 或回车 | 无 | 自己匹配、准备、选物和返回大厅。开启自动操作后，助手仍可在局内点击。 |
 | 自动匹配 · 自选物品 | `3` | `--auto-match` | 从选场大厅开始，获拍后自己处理选物。助手准备、返回大厅并按剩余局数继续匹配。 |
 | 自动匹配 · 全部转币 | `2` | `--auto-match --convert-rewards` | 从选场大厅开始。助手会将本局获拍的可选物品全部转为竞拍硬币，**不可撤销**。 |
 
@@ -103,7 +101,7 @@ ZIP 可按时间顺序回放多张截图。也可以把 `--replay` 后的路径�
 
 ### 显示「系统拒绝移动鼠标」时
 
-如果脚本已识别场次和角色，随后提示 `SetCursorPos` 失败，说明这一次尚未发出鼠标按下。自动操作在启动和锁定游戏窗口时核对进程权限。若明确显示游戏为管理员权限、脚本为普通权限，在文件资源管理器中右键自己信任的 `数学打局与采集.cmd`，选择「以管理员身份运行」，核对并同意 Windows 的授权提示。手动采集和估价面板保持普通启动即可。程序不会自动提权。
+如果脚本已识别场次和角色，随后提示 `SetCursorPos` 失败，说明这一次尚未发出鼠标按下。自动操作在启动和锁定游戏窗口时核对进程权限。若明确显示游戏为管理员权限、脚本为普通权限，在文件资源管理器中右键自己信任的 `启动拍卖助手.cmd`，选择「以管理员身份运行」，核对并同意 Windows 的授权提示。手动采集和估价面板保持普通启动即可。程序不会自动提权。
 
 若权限检查通过但鼠标仍被拒绝，确认 Windows 桌面已解锁、没有系统弹窗，游戏窗口处于前台且鼠标可自由移动。点击失败时控制台会区分移动失败、位置读取失败和坐标不一致。开启采集时，`local/automation_diagnostics.jsonl` 会记录取消的动作和系统提供的错误码。
 
@@ -145,22 +143,6 @@ ZIP 可按时间顺序回放多张截图。也可以把 `--replay` 后的路径�
 
 `complete` 仅表示几何核验通过。物品身份的识别数量另见 `identified`。`partial`、`unavailable` 和没有棋盘的旧局仍可用于箱值训练。训练数据接口 `auction.collection.board_training_examples(path, room, agent)` 只在 `label` 中返回结算布局。`result.layout` 始终是数学求解器举出的可行排布，不能当作真实布局。
 
-## 验证与依赖
+## 视觉资源
 
-第一条命令运行自动化测试，缺少可选素材时会跳过对应项目。第二条检查公开结算回放，需要先按[离线识别步骤](#先试离线识别)准备 ZIP。另有一项导航测试使用 `references/ZenlessZoneZero-Auction-Advisor/docs/screenshots/` 的截图，`--replays` 不下载该仓库，可按[版本清单](../docs/repositories.json)单独准备。
-
-```powershell
-.\.venv\Scripts\python.exe -X utf8 -m unittest discover -s automation -t .
-.\.venv\Scripts\python.exe -X utf8 -m automation.check_replays
-```
-
-视觉模块从单独的 [Nerou2/auction-price-solver 06f729c](https://github.com/Nerou2/auction-price-solver/tree/06f729ce0f24a28b5867949737fe49e2df873a78) 导入，启动时检查所需源码与资源哈希。升级该仓库后需重新审核视觉适配与校验值。除项目数学依赖外，已用 Pillow 11.3.0、opencv-python 4.11.0.86、onnxruntime 1.19.2 验证。测试图来自 [LLsetnow 的实机指南](https://github.com/LLsetnow/ZenlessZoneZero-Auction-Advisor/blob/main/docs/screens.md) 和 [caop23 的回放库](https://github.com/caop23/ZenlessZoneZero-Auction/tree/main/data/replays)。
-
-在当前 60 个回放包中，结算 OCR 读数与标注相同 59 次，拒识 1 次，误读 0 次。拒识包 `06a914974973feb01982a9f0.zip` 的结算帧实际显示选场大厅。这个检查只核对了结算截图上的箱值，无法衡量拍前估价效果。
-
-另用两局回放在隔离临时目录验证采集流程，均未并入本机实战记录。
-
-| 回放 | 识别结果 | 结算箱值 | 回合 / 选卡样本 |
-| --- | --- | ---: | ---: |
-| `f5aa6e7eab47896cecfdda63.zip` | 首轮确认收藏纪念 5 件 | 10,317,300 | 2 / 2 |
-| `2ddce6fc86814a402eb0817c.zip` | 首轮有一个品类图标不清，未锁整类。后续单帧最多 6 个虚线提示 | 5,452,250 | 3 / 3 |
+读屏使用单独下载的 [Nerou2/auction-price-solver 06f729c](https://github.com/Nerou2/auction-price-solver/tree/06f729ce0f24a28b5867949737fe49e2df873a78)。启动时会校验视觉模块和模型文件。若提示版本不匹配，请在项目根目录运行 `.\.venv\Scripts\python.exe -X utf8 setup_references.py --check`，按[版本清单](../docs/repositories.json)核对本地资源。测试和排查步骤见[维护指南](../AGENT.md)。

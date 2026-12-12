@@ -151,7 +151,7 @@ def view_name(row):
 
 def collector_status(path):
     """Only a fresh recording heartbeat can identify a live auction."""
-    launch = "双击「数学打局与采集.cmd」，数据采集选 2。"
+    launch = "打开「启动拍卖助手.cmd」，在设置中开启数据采集后启动读屏。"
     try:
         data = json.loads(path.read_bytes())
         if not isinstance(data, dict) or type(data["active"]) is not bool:
@@ -162,7 +162,7 @@ def collector_status(path):
         if not -2 <= time.time() - float(data["ts"]) <= 15:
             return "采集已离线", "超过 15 秒未更新，请检查采集窗口。", RED, None
         if data["recording"] is not True:
-            return "采集已关闭", "本局只显示控制台建议，面板不会收到新记录。", GOLD, None
+            return "采集已关闭", "本局仅显示实时建议，不保存新记录。", GOLD, None
         mode = "自动操作" if data.get("play") else "手动操作"
         match = data.get("match_id") or None
         return "采集在线", f"{mode}  ·  {message or '等待拍卖画面'}", MINT if match else GOLD, match

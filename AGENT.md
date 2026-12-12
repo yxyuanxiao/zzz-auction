@@ -12,7 +12,20 @@ $python = ".\.venv\Scripts\python.exe"
 & $python -X utf8 -m unittest discover -s automation -t .
 ```
 
-已有依赖可用 `setup_references.py --check` 核对。涉及读屏时，用 `setup_references.py --replays` 补齐公开回放，留意测试输出里的跳过项。内存紧张时可分别运行 `-m unittest automation.test_reveals` 和 `-m unittest automation.test_skill`，让每个进程单独加载视觉模型。
+已有依赖可用 `setup_references.py --check` 核对。内存紧张时可分别运行 `-m unittest automation.test_reveals` 和 `-m unittest automation.test_skill`，让每个进程单独加载视觉模型。
+
+### 可选的离线复核
+
+安装 Git LFS 后，用 `--replays` 获取 [Wuwang777 的终拍数据](https://github.com/Wuwang777/zzz-auction)和 [caop23 的回放包](https://github.com/caop23/ZenlessZoneZero-Auction)。其中 60 个 ZIP 约 707 MiB。缺少 ZIP 时，相关测试会跳过。导航测试另需[独立截图](https://github.com/LLsetnow/ZenlessZoneZero-Auction-Advisor/tree/f0f5ec643033884713084ba25c49e4d8e6b0a645/docs/screenshots)，可按[版本清单](docs/repositories.json)放到 `references/ZenlessZoneZero-Auction-Advisor/docs/screenshots/`。
+
+```powershell
+& $python -X utf8 setup_references.py --replays
+& $python -X utf8 -m automation.check_replays
+& $python -X utf8 replay.py
+& $python -X utf8 replay.py --external
+```
+
+两个估价脚本分别更新 `reports/replay.json` 和 `reports/external.json`。对照面板时看 `median.mae`，对照手填工具时看 `mean.mae`。还可按需运行 `demo_collection.py`、`layout_check.py`、`clue_check.py` 检查采集、棋盘排布和线索评分。
 
 ## 改动从哪里开始
 
@@ -24,6 +37,7 @@ $python = ".\.venv\Scripts\python.exe"
 
 ## 容易引入误判的地方
 
+- 桌面入口为 [启动拍卖助手.cmd](启动拍卖助手.cmd)。面板与 `start_collect.py` 共用 `panel_settings.py` 的初始设置和流程编号。交互脚本不读取已保存偏好。保留编号 1 手动匹配、2 全部转币、3 自选物品，避免改变旧设置的含义。
 - 金额用竞拍硬币。输入的 `room` 是入场费，`spent` 只计已付线索费。未知量留空，明确为零才填 `0`。件均价和每格均价分别按件数、占格数还原，保留显示精度。
 - 12×10 棋盘从左上角 `(1, 1)` 起算，末行可留空。虚线格只提供局部证据，不能逐格计件。整盘搜索耗尽预算时保留“待定”，示例排布不能反写为已观测位置。
 - 实时模式默认只读，使用数学估价。实验点击需显式开启 `--play` 并给出 `--max-bid`。上限为零只关闭终拍，购卡另受 `--clue-budget` 限制。保留 F8 停止、前台与报价复核、换局清空状态。警告时暂停付款，唯一例外为第 5 轮仅低样本且可区分模拟估值时的终拍策略，见 `auction/bidding.py`。

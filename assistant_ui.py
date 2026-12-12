@@ -13,10 +13,10 @@ from PySide6.QtWidgets import (QApplication, QFrame, QMessageBox, QSizeGrip, QVB
 
 from auction.metadata import LOG
 from auction.bidding import selected_quantile
-from panel_form import FLOWS, Preferences
+from panel_form import Preferences
 from panel_history import recent_matches
 from panel_runner import Runner
-from panel_settings import Settings, load_settings, save_settings
+from panel_settings import FLOWS, Settings, load_settings, save_settings
 from panel_views import Views, money
 from panel_widgets import DARK, LIGHT, Page, box, button, icon, label, line, row, style
 

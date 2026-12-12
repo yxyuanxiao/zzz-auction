@@ -17,9 +17,15 @@ from panel_settings import Settings, load_settings, save_settings
 
 
 class LauncherTests(unittest.TestCase):
+    def test_single_desktop_launcher(self):
+        root = Path(__file__).resolve().parents[1]
+        launchers = [p for p in root.glob("*.cmd") if "panel.py" in p.read_text(encoding="utf8")]
+        self.assertEqual([p.name for p in launchers], ["启动拍卖助手.cmd"])
+        script = launchers[0].read_text(encoding="utf8")
+        self.assertIn(r'"%~dp0.venv\Scripts\pythonw.exe" -X utf8 "%~dp0panel.py"', script)
+
     def test_entrypoint_owns_event_loop_and_releases_lock(self):
         root = Path(__file__).resolve().parents[1]
-        self.assertEqual((root/"启动估价面板.cmd").read_bytes(), (root/"数学打局与采集.cmd").read_bytes())
         executable = Path(sys.executable).with_name("pythonw.exe")
         code = """
 import runpy, sys

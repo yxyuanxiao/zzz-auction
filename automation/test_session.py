@@ -423,7 +423,32 @@ class LauncherTests(unittest.TestCase):
                     args = run.call_args.args[0]
                     self.assertEqual((args.play, args.record), (play, record))
                     self.assertEqual(args.max_bid, 0 if play else None)
-                    self.assertEqual((args.auto_match,args.convert_rewards,args.public_bid_cap),(play,play,0))
+                    self.assertEqual((args.auto_match, args.convert_rewards, args.public_bid_cap), (False, False, 0))
+
+    def test_interactive_defaults_and_explicit_flows(self):
+        import start_collect
+        from panel_settings import Settings
+
+        for flow, auto_match, convert in [("", False, False), ("1", False, False),
+                                          ("2", True, True), ("3", True, False)]:
+            with self.subTest(flow=flow), patch("builtins.print"), \
+                    patch("builtins.input", side_effect=["2", "", "", "", "", "", "", flow]), \
+                    patch("start_collect.collect") as run:
+                start_collect.main()
+                args = run.call_args.args[0]
+                self.assertEqual((args.auto_match, args.convert_rewards), (auto_match, convert))
+                if not flow:
+                    self.assertEqual(args, Settings(play=True).to_args())
+
+    def test_interactive_enter_keeps_manual_control(self):
+        import start_collect
+
+        with patch("builtins.print"), patch("builtins.input", side_effect=[""] * 4), \
+                patch("start_collect.collect") as run:
+            start_collect.main()
+        args = run.call_args.args[0]
+        self.assertFalse(args.play or args.auto_match or args.convert_rewards)
+        self.assertEqual((args.record, args.games, args.room), (True, 1, "新贵场"))
 
 
 if __name__ == "__main__":

@@ -5,15 +5,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QButtonGroup, QLineEdit, QSlider
 
 from auction.bidding import LOW_SAMPLE_BIDS
-from panel_settings import Settings
+from panel_settings import FLOWS, Settings
 from panel_widgets import Page, Toggle, box, button, line, row
-
-
-FLOWS = {
-    1: ("手动匹配", "自己匹配、准备、选物和返回，助手处理局内操作。"),
-    3: ("自动匹配 · 自选物品", "自动准备、结算返回和下一局，获拍后等你选物。"),
-    2: ("自动匹配 · 全部转币", "获拍后跳过选物，全部转为竞拍硬币，不可撤销。"),
-}
 
 
 class Preferences(Page):
