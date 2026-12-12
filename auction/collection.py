@@ -1,0 +1,265 @@
+"""Append real screen events immediately; materialize clean, per-match data locally."""
+from collections import Counter, defaultdict
+from datetime import datetime
+import json
+import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from . import _record
+from .catalog import DATA, LOG, AGENTS, ROOMS
+
+SCHEMA = 1
+STATE = ('room','agent','round','items','known','complete_cats','complete_grades','revealed_ids',
+         'category_reveals','category_counts','group_facts','partial','spent','options','costs')
+RESULT = ('mean','median','low','high','bid_cap','effective_samples','mode','warnings','ranking',
+          'deductions','engine','packing','layout')
+DETAILS = ('stage','offers','confirmed_clues','stats','final','action','selected_clue',
+           'selected_cost','slot','submitted_bid','confirmed_bid','won','net','expense',
+           'shop_seconds','next_preview')
+
+
+def subset(obj, keys):
+    return {k: obj[k] for k in keys if k in obj}
+
+
+class Collector:
+    """Exactly one match per instance. No inference or network traffic here."""
+    def __init__(self, play=False, path=None):
+        self.path = Path(path) if path is not None else LOG
+        self.play = bool(play)
+        self.match_id = None
+        self.events = 0
+        self.closed = False
+        self.settled = False
+        self.export_failed = False
+
+    def __call__(self, match_id, state, result, actual=None, bid=None, **extra):
+        if self.closed or self.settled or (self.match_id and self.match_id != match_id):
+            raise ValueError('采集器已结束或局号发生变化，拒绝串局')
+        event = extra.get('event', 'settlement' if actual is not None else 'snapshot')
+        if event not in ('snapshot','action','settlement') or (event=='settlement')!=(actual is not None):
+            raise ValueError('事件类型和结算标记不一致')
+        self.match_id = match_id
+        row = _record(self.path,match_id,subset(state,STATE),subset(result,RESULT),actual,bid,
+                      source='screen',event=event,schema=SCHEMA,version=DATA['version'],
+                      policy='math',play=self.play,seq=self.events,**subset(extra,DETAILS))
+        self.events += 1
+        self.settled = event=='settlement'
+        return row
+
+    def close(self, reason=''):
+        if self.closed:
+            return '本局已保存'
+        self.closed = True
+        if not self.match_id:
+            return '没有确认到有效的拍前信息，未创建样本'
+        if not self.settled:
+            _record(self.path,self.match_id,{}, {},source='screen',event='stop',
+                    schema=SCHEMA,seq=self.events,reason=str(reason)[:180],policy='math')
+        try:
+            info = rebuild(self.path)
+        except OSError as exc:
+            self.export_failed = True
+            return f'已保存原始记录，数据整理失败，可重新运行 python -m auction dataset。{exc}'
+        return (f"数学采集 · 本局 {self.events} 条记录 · "
+                f"累计有效 {info['complete']} 局 / {info['samples']} 个回合样本 · "
+                f"未结算 {info['incomplete']} 局 · 异常 {info['rejected']} 局")
+
+
+def _rows(stream):
+    offset = 0
+    for n,line in enumerate(stream,1):
+        try:
+            row = json.loads(line)
+            if not isinstance(row,dict) or not isinstance(row.get('match_id'),str):
+                row = None
+        except ValueError:
+            row = None
+        yield n,offset,row
+        offset += len(line)
+
+
+def read_rows(path):
+    if path.exists():
+        with path.open('rb') as stream:
+            for n,_,row in _rows(stream):
+                yield n,row
+
+
+def _matches(path, failed):
+    """Index contiguous runs by byte offset and count, then load one match at a time."""
+    if not path.exists():
+        return
+    groups = defaultdict(list)
+    with path.open('rb') as stream:
+        previous = None
+        for n,offset,row in _rows(stream):
+            if row is None:
+                failed.append(n)
+            mid = (row['match_id'] if row and row.get('source')=='screen'
+                   and row.get('schema')==SCHEMA else None)
+            if mid:
+                if mid == previous:
+                    groups[mid][-1][1] += 1
+                else:
+                    groups[mid].append([offset,1])
+            previous = mid
+        # Match IDs may reappear after other games, bad lines or manual records.
+        for mid,runs in groups.items():
+            rows = []
+            for offset,count in runs:
+                stream.seek(offset)
+                rows.extend(json.loads(stream.readline()) for _ in range(count))
+            yield mid,rows
+
+
+def valid_observation(r):
+    state, result = r['state'],r['result']
+    return (state['room'] in ROOMS and state['agent'] in AGENTS and state['round'] in range(1,6)
+            and all(type(result[k]) in (int,float) and math.isfinite(result[k]) and result[k]>0
+                    for k in ('low','mean','median','high'))
+            and result['low']<=result['median']<=result['high'])
+
+
+def snapshot(row):
+    # Keep the observation and the future label in separate fields. In
+    # particular, never copy a state or result out of the settlement event.
+    return dict(ts=row['ts'],seq=row.get('seq'),stage=row.get('stage'),
+                state=subset(row['state'],STATE),result=subset(row['result'],RESULT),
+                offers=row.get('offers',[]),confirmed_clues=row.get('confirmed_clues',[]),
+                final=row.get('final',{}),**subset(row,('stats','confirmed_bid','shop_seconds')))
+
+
+def classify(mid, rows):
+    report = dict(match_id=mid,events=len(rows),status='rejected',reason='',samples=0)
+    def reject(why):
+        report['reason'] = why
+        return report,[],[]
+    endpoints = [(i,r) for i,r in enumerate(rows) if r.get('event')=='settlement']
+    if not endpoints:
+        report.update(status='incomplete',reason=rows[-1].get('reason') or '缺少已核实的结算')
+        return report,[],[]
+    end, label = endpoints[0]
+    amount = label.get('actual')
+    if type(amount) not in (int,float) or not 0<amount<100_000_000 or amount%50:
+        return reject('箱值无效')
+    if any(r.get('actual')!=amount for _,r in endpoints):
+        return reject('同一局出现不同结算箱值')
+    if any(r.get('event')!='settlement' for r in rows[end:]):
+        return reject('结算后出现新事件')
+    if any(r.get('actual') is not None or r.get('event') not in ('snapshot','action') for r in rows[:end]):
+        return reject('拍前事件混入标签或未知记录')
+    obs = [(i,r) for i,r in enumerate(rows[:end]) if r.get('event')=='snapshot']
+    if not obs or not all(valid_observation(r) for _,r in obs):
+        return reject('拍前记录缺失或估价无效')
+    if any(r.get('schema')!=SCHEMA or r.get('version')!=DATA['version'] or r.get('policy')!='math'
+           for r in rows[:end+1]):
+        return reject('采集版本或策略不符')
+    profile = {(r['state']['room'],r['state']['agent']) for r in rows[:end+1]}
+    if len(profile)!=1:
+        return reject('同一局出现多个场次或角色')
+    room, agent = profile.pop()
+    stages = [r['state']['round'] for _,r in obs]
+    if stages!=sorted(stages):
+        return reject('回合倒退')
+    if [r.get('seq') for r in rows[:end+1]]!=list(range(end+1)):
+        return reject('事件有缺口或重复')
+    # Append order is authoritative. A backwards clock must never silently
+    # move a post-auction observation into a training example.
+    ts = [datetime.fromisoformat(r['ts']) for r in rows[:end+1]]
+    if ts!=sorted(ts):
+        return reject('本机时间倒退')
+    common = dict(match_id=mid,room=room,agent=agent,version=DATA['version'],
+                  play=bool(label.get('play')),settled_at=label['ts'])
+    report.update(common,duplicate_settlements=len(endpoints)-1,
+                  warnings=sum(bool(r['result'].get('warnings')) for _,r in obs))
+    latest = {r['state']['round']:r for _,r in obs}
+    samples = [dict(common,round=turn,observation=snapshot(r),label={'box_value':amount})
+               for turn,r in latest.items()]
+    decisions = []
+    # Keep the earliest complete candidate view, the click and the eventual
+    # confirmation separate. A missing confirmation is not a negative label.
+    seen = set()
+    for i,r in obs:
+        turn = r['state']['round']
+        opts = r['state'].get('options',[])
+        key = turn,r.get('stage'),tuple(opts)
+        if not opts or key in seen or r.get('confirmed_clues'):
+            continue
+        seen.add(key)
+        later = [x for x in rows[i+1:end] if x['state']['round']==turn]
+        action = next((x for x in later if x.get('event')=='action' and x.get('selected_clue') in opts
+                       and r.get('stage')=='线索购买'),None)
+        hit = next((x for x in later if x.get('stage')==r.get('stage')
+                    and set(x.get('confirmed_clues',[])).intersection(opts)),None)
+        confirmed = [k for k in hit.get('confirmed_clues',[]) if k in opts] if hit else []
+        known = r['state'].get('known',{})
+        new_facts = {k:v for k,v in hit['state'].get('known',{}).items() if k not in known} if hit else {}
+        decisions.append(dict(common,round=turn,observation=snapshot(r),
+                              label=dict(box_value=amount,attempt=subset(action or {},
+                                         ('slot','selected_clue','selected_cost','ts')) or None,
+                                         confirmed_clues=confirmed or None,new_facts=new_facts)))
+    report.update(status='complete',samples=len(samples),decisions=len(decisions))
+    return report,samples,decisions
+
+
+def _write_rows(stream, rows):
+    for row in rows:
+        stream.write(json.dumps(row,ensure_ascii=False,allow_nan=False)+'\n')
+
+
+def _export(path, folder):
+    failed = []
+    status = Counter()
+    profiles = defaultdict(Counter)
+    samples = decisions = 0
+    with (folder/'samples.jsonl').open('w',encoding='utf8') as observations, \
+         (folder/'decisions.jsonl').open('w',encoding='utf8') as choices, \
+         (folder/'quality.jsonl').open('w',encoding='utf8') as audit:
+        for mid,rows in _matches(path,failed):
+            try:
+                report, snapped, cards = classify(mid,rows)
+            except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
+                report, snapped, cards = dict(match_id=mid,status='rejected',reason='事件字段异常'),[],[]
+            _write_rows(observations,snapped)
+            _write_rows(choices,cards)
+            _write_rows(audit,[report])
+            status[report['status']] += 1
+            if snapped:
+                tally = profiles[report['room'],report['agent']]
+                tally.update(matches=1,samples=len(snapped))
+            samples += len(snapped)
+            decisions += len(cards)
+            del rows, snapped, cards
+    return dict(matches=sum(status.values()),complete=status['complete'],incomplete=status['incomplete'],
+                rejected=status['rejected'],samples=samples,decisions=decisions,
+                damaged_lines=failed,profiles=[dict(room=r,agent=a,**c) for (r,a),c in profiles.items()])
+
+
+def rebuild(path=LOG):
+    """Stage all output before replacing any files. Leave the source log untouched."""
+    path = Path(path)
+    target = path.parent/'dataset'
+    target.mkdir(parents=True,exist_ok=True)
+    with TemporaryDirectory(dir=target) as temp:
+        folder = Path(temp)
+        summary = _export(path,folder)
+        (folder/'summary.json').write_text(
+            json.dumps(summary,ensure_ascii=False,allow_nan=False,indent=2)+'\n',encoding='utf8')
+        for name in ('samples.jsonl','decisions.jsonl','quality.jsonl','summary.json'):
+            (folder/name).replace(target/name)
+    return summary
+
+
+def training_events(path,room,agent):
+    """Adapt only verified screen rows to the grouped, chronological trainer."""
+    rebuild(path)
+    labels = {}
+    for _,row in read_rows(Path(path).parent/'dataset/samples.jsonl'):
+        if not row or row['room']!=room or row['agent']!=agent:
+            continue
+        yield dict(row['observation'],match_id=row['match_id'],actual=None)
+        labels[row['match_id']] = dict(ts=row['settled_at'],match_id=row['match_id'],
+                                       actual=row['label']['box_value'])
+    yield from labels.values()

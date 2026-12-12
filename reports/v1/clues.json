@@ -1,0 +1,56 @@
+{
+  "matches": 85,
+  "baseline_mae": 1291708,
+  "choices": [
+    {
+      "grade": "S",
+      "predicted_gain": 98406,
+      "actual_gain": 118135,
+      "mae": 1173574,
+      "ci95": [
+        691,
+        246273
+      ]
+    },
+    {
+      "grade": "Z",
+      "predicted_gain": 94650,
+      "actual_gain": 135874,
+      "mae": 1155835,
+      "ci95": [
+        24631,
+        257060
+      ]
+    },
+    {
+      "grade": "C",
+      "predicted_gain": 21618,
+      "actual_gain": 69474,
+      "mae": 1222234,
+      "ci95": [
+        32569,
+        109386
+      ]
+    },
+    {
+      "grade": "A",
+      "predicted_gain": 20659,
+      "actual_gain": 138061,
+      "mae": 1153648,
+      "ci95": [
+        69182,
+        206328
+      ]
+    },
+    {
+      "grade": "B",
+      "predicted_gain": 17481,
+      "actual_gain": 9811,
+      "mae": 1281898,
+      "ci95": [
+        -36489,
+        55201
+      ]
+    }
+  ]
+}

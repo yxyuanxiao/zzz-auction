@@ -1,0 +1,31 @@
+# zzz-auction 维护指南
+
+## 本地验证
+
+在仓库根目录按 [README](README.md) 创建虚拟环境并安装 `requirements.txt`。首次运行还需要 `references/` 下的图鉴、分场统计和视觉资源。`auction/metadata.py` 在导入时就会读取图鉴。
+
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+& $python -X utf8 setup_references.py
+& $python -X utf8 -m auction predict examples/round.json
+& $python -X utf8 -m unittest discover -s tests
+& $python -X utf8 -m unittest discover -s automation -t .
+```
+
+已有依赖可用 `setup_references.py --check` 核对。涉及读屏时，用 `setup_references.py --replays` 补齐公开回放，留意测试输出里的跳过项。内存紧张时可分别运行 `-m unittest automation.test_reveals` 和 `-m unittest automation.test_skill`，让每个进程单独加载视觉模型。
+
+## 改动从哪里开始
+
+| 任务 | 入口和验证重点 |
+| --- | --- |
+| 估价、选卡 | 从 `auction.predict` 跟到 `evidence.py`、`sampling.py` 和 `information.py`。用固定的 `seed` 和 `samples` 对照同一输入的估价、警告和线索排名。 |
+| 面板或输入字段 | 对照 `examples/round.json`、`panel.py` 和 `automation/session.py`。若字段需要写入记录，检查 `auction/collection.py` 的字段白名单及旧记录回放。 |
+| 读屏和操作 | `automation/vision.py` 适配外部视觉库，`skill.py` 判断整类揭示，`session.py` 管理单局状态。先用模拟帧或 [离线回放](automation/README.md#先试离线识别) 验证。升级外部库时复核 [来源版本](docs/repositories.json) 和 `HASHES`。 |
+
+## 容易引入误判的地方
+
+- 金额用竞拍硬币。输入的 `room` 是入场费，`spent` 只计已付线索费。未知量留空，明确为零才填 `0`。件均价和每格均价分别按件数、占格数还原，保留显示精度。
+- 12×10 棋盘从左上角 `(1, 1)` 起算，末行可留空。虚线格只提供局部证据，不能逐格计件。整盘搜索耗尽预算时保留“待定”，示例排布不能反写为已观测位置。
+- 实时模式默认只读，使用数学估价。实验点击需显式开启 `--play` 并给出 `--max-bid`。上限为零只关闭终拍，购卡另受 `--clue-budget` 限制。保留 F8 停止、前台与报价复核、警告时暂停付款和换局清空状态的逻辑。
+- 区分点击尝试、界面确认和结算。按 `match_id` 隔离样本，拍前输入只用当时的观测，结算箱值只作标签。测试采集时用临时目录，避免写入真实对局库。
+- 提交前检查暂存文件。保留 `local/`、第三方仓库、生成的报告和模型在本机。复现问题时优先提供最小 JSON 样例，去掉昵称、余额、截图和 OCR 原文。

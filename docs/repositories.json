@@ -1,0 +1,102 @@
+{
+  "Alcatraz-predictor": {
+    "origin": "https://github.com/Alcatraz-Zhang/zzz-auction-predictor.git",
+    "commit": "9884cacea43587e9ec6ea42f5b56f0d5b7fc9e16"
+  },
+  "Auction-Lab": {
+    "origin": "https://github.com/TheTenth-THU/Auction-Lab.git",
+    "commit": "051c39dc7a15819766f663f1f523571b35c7224f"
+  },
+  "auction-price-solver": {
+    "origin": "https://github.com/Nerou2/auction-price-solver.git",
+    "commit": "06f729ce0f24a28b5867949737fe49e2df873a78"
+  },
+  "auction-tycoon": {
+    "origin": "https://github.com/yyRobin1134/auction-tycoon.git",
+    "commit": "b059f27430d79ad32bd0f010e309c94e5f73d408"
+  },
+  "auction-tycoon-mumu": {
+    "origin": "https://github.com/JD-SkQ/auction-tycoon-mumu.git",
+    "commit": "3b5254519f43c819a90d3210a187553e78b57317"
+  },
+  "bidding-guestimate": {
+    "origin": "https://github.com/traveling-entropy/bidding-guestimate.git",
+    "commit": "aa6a1e1f8464b24f5f9c889bf47a431665014c9c"
+  },
+  "kinggod-predictor": {
+    "origin": "https://github.com/kinggod899/zzz-auction-predictor.git",
+    "commit": "118c27e4178e4a4c6f5100c9e5f5d70db508c4a3"
+  },
+  "Matthew-zzz-auction": {
+    "origin": "https://github.com/MatthewHA233/zzz-auction.git",
+    "commit": "f0aae76e30c3c5fb85b8e155dad0157aaf9087c7"
+  },
+  "Vanfer-zzz-auction": {
+    "origin": "https://github.com/0xVanfer/zzz-auction.git",
+    "commit": "78016635c665230e2c837d53fb997b007dd333b8"
+  },
+  "ZenlessZoneZero-Auction": {
+    "origin": "https://github.com/caop23/ZenlessZoneZero-Auction.git",
+    "commit": "c7a5c4c3348353dabc69b22e2e0795975c57b2fc"
+  },
+  "ZenlessZoneZero-Auction-Advisor": {
+    "origin": "https://github.com/LLsetnow/ZenlessZoneZero-Auction-Advisor.git",
+    "commit": "f0f5ec643033884713084ba25c49e4d8e6b0a645"
+  },
+  "zzz-auction": {
+    "origin": "https://github.com/Wuwang777/zzz-auction.git",
+    "commit": "e2a8569421df66367108d48831c44ceb4be84abc"
+  },
+  "zzz-auction-afk": {
+    "origin": "https://github.com/LS-plan/zzz-auction-afk.git",
+    "commit": "37bb5f403fea2941753d5443a35e5b671d9f4708"
+  },
+  "zzz-auction-automation": {
+    "origin": "https://github.com/Gao2007/zzz-auction-automation.git",
+    "commit": "a03ce064d3675864a839759c95005c94b9ee38dd"
+  },
+  "zzz-auction-bot": {
+    "origin": "https://github.com/Terry1238832/zzz-auction-bot.git",
+    "commit": "5ac2fd56b56bdce5f97f80f84670184ff3fcde86"
+  },
+  "zzz-auction-predictor": {
+    "origin": "https://github.com/cautious233/zzz-auction-predictor.git",
+    "commit": "618210b41d4e1ecbfa14a70539e7b53d4bbb6319"
+  },
+  "zzz-auction-predictor-upstream": {
+    "origin": "https://github.com/cautious233/zzz-auction-predictor-upstream.git",
+    "commit": "3df5e8088c61f8abc881a5ae351091037aec844b"
+  },
+  "ZZZ-Auction-Sim": {
+    "origin": "https://github.com/LLsetnow/ZZZ-Auction-Sim.git",
+    "commit": "2621458e60dea962b81f56ac6e91e303cb6f4a81"
+  },
+  "zzz-auction-tycoon": {
+    "origin": "https://github.com/xiangyue9527/zzz-auction-tycoon.git",
+    "commit": "a94431ebc349333c0616f14e5caac3e0ca244cce"
+  },
+  "zzz-bidking-advisor": {
+    "origin": "https://github.com/EmersonCh1458/zzz-bidking-advisor.git",
+    "commit": "196ad267688f14dd0bd824ef4368735332c0575a"
+  },
+  "zzz-bidking-hud": {
+    "origin": "https://github.com/WKXiaoZe/zzz-bidking-hud.git",
+    "commit": "91493bacf4294eb4e524ab35bed769f2061a7069"
+  },
+  "zzz-gavel": {
+    "origin": "https://github.com/JohnathanT55/zzz-gavel.git",
+    "commit": "738748fd30f14a58cd1f8af302bc6a0527c39471"
+  },
+  "zzz-starbid": {
+    "origin": "https://github.com/lumofeimo/zzz-starbid.git",
+    "commit": "5f61fe9a91b8e721dfc3e880ea4c8270d10d4b98"
+  },
+  "zzz_auction_game_auxiliary_tool": {
+    "origin": "https://github.com/wovp/zzz_auction_game_auxiliary_tool.git",
+    "commit": "bf42d5682db79cf7f8bdee95fdedd7e5758eb405"
+  },
+  "ZZZGG": {
+    "origin": "https://github.com/SangonomiyaSomi/ZZZGG.git",
+    "commit": "890c4e36e3329900b79ba11f12850962215d395e"
+  }
+}

@@ -1,0 +1,6 @@
+numpy==1.26.4
+scipy==1.13.1
+pillow==11.3.0
+opencv-python==4.11.0.86
+onnxruntime==1.19.2
+windows-capture==2.0.1; sys_platform == "win32"

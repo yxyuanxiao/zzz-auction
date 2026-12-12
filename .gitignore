@@ -1,0 +1,55 @@
+# Local matches, exports, third-party checkouts and captures
+/local/
+/references/
+/screenshots/
+/captures/
+*.jsonl
+*.zip
+*.log
+*.err
+*.onnx
+*.npz
+
+# Keep only the published, fixed baselines used by replay.py and --ai.
+/reports/*
+!/reports/v1/
+!/reports/v2/
+/reports/v1/*
+/reports/v2/*
+!/reports/v1/clues.json
+!/reports/v1/replay-model.json
+!/reports/v1/replay.json
+!/reports/v1/external.json
+!/reports/v2/replay.json
+!/reports/v2/external.json
+
+# Python environments, caches and build output
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+/build/
+/dist/
+
+# Credentials and local settings
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
