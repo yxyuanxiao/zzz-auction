@@ -11,7 +11,7 @@ from .bidding import SAMPLE_WARNING, ceiling
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 
 
-def predict(state, *, use_ai=False, seed=341, samples=4096):
+def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
     import numpy as np
     from .evidence import Evidence, number
     from .sampling import sample
@@ -25,6 +25,10 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
         raise ValueError('请核对场次、代理人和回合')
     spent = number(state.get('spent',0))
     e = Evidence(state)
+    if beta is None and use_ai:
+        from .beta import Beta
+        beta = Beta.load(room, state["agent"])
+    parts = {} if beta is not None else None
     prepare(e)
     e.deductions.extend(describe(e,whole=True))
     warnings = []
@@ -35,10 +39,10 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
         board, y, eff = None,np.array([value]),None
         mode = '算术锁价'
     else:
-        board,y,eff = sample(e,room,np.random.default_rng(seed),samples)
+        board,y,eff = sample(e,room,np.random.default_rng(seed),samples,parts=parts)
         if eff<40:
             # Guide the retry by count evidence without changing the payment threshold.
-            board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3,guide=True)
+            board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3,guide=True,parts=parts)
         mode = '均价反推' if e.targets or '全箱' in e.domains else '约束采样'
         varied = np.ptp(y) > 0
         if eff < 40 or not varied:
@@ -53,8 +57,8 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
         if not stats['feasible']:
             warnings.append('采样未找到可验证的整盘组合，请复核位置及线索')
             cap = 0
-    result = dict(engine='math-v3.2',deductions=e.deductions,packing=e.packing,layout=e.layout,
-                  mean=round(float(y.mean())),median=median,low=low,high=high,
+    result = dict(engine='math-v3.3',deductions=e.deductions,packing=e.packing,layout=e.layout,
+                  mean=round(float(y.mean())),median=median,low=low,p25=safe,high=high,
                   bid_cap=cap,mode=mode,ai=None,warnings=warnings,
                   effective_samples=None if eff is None else round(eff),
                   candidates=sorted((e.targets or e.domains.get('全箱',{})).values()),
@@ -69,6 +73,8 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
     if use_ai and not exact:
         from .neural import estimate
         result['ai'] = estimate(state,result)
+    if beta is not None:
+        result["beta"] = beta.estimate(state, result, e, board, parts)
     return result
 
 

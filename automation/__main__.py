@@ -9,7 +9,8 @@ from pathlib import Path
 
 from auction.bidding import DEFAULT_LOW_SAMPLE_BID, LOW_SAMPLE_BIDS, selected_quantile
 from .desktop import ForegroundChange, window_change
-from .session import Action, Match, ROOMS
+from .session import AGENT, Action, Match, ROOMS
+from auction.beta import Beta, summary as beta_summary
 from .vision import ScreenReader
 
 
@@ -44,6 +45,16 @@ def _action_text(action, result=None):
 def describe(match, action):
     text = match.status
     if match.result and not match.done:
+        if match.result.get("beta"):
+            text += " · " + beta_summary(match.result["beta"])
+        if match.rush:
+            from auction.rush import VERDICTS
+            hint = match.rush
+            text += f" · AI 抢拍 {VERDICTS[hint['decision']]} · {hint['reason']}"
+            if hint.get("fee"):
+                text += f" · 抢拍费 {hint['fee']:,}"
+            if "delta" in hint:
+                text += f" · 抢后上限 {hint['cap']:,} · 相对等待估算 {hint['delta']:+,}"
         repeated = [f"{r['id']} {r.get('reason') or '已知'}" for r in match.result.get('ranking',[])
                     if r.get('redundant')]
         if repeated:
@@ -138,6 +149,15 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
     if play and binding is not None:
         raise ValueError('自动操作必须使用前台校验')
     previous = None
+    last_rush = None
+    def show_rush(data):
+        # Unlike archived snapshots this signal also clears on transitions
+        # and restores a previously seen frame after a temporary obstruction.
+        nonlocal last_rush
+        if monitor and monitor.emit and data != last_rush:
+            monitor.emit("rush", data)
+            last_rush = data
+
     payment_state = None
     reported = set()
     # Waiting at the lobby must not consume the auction's own time limit.
@@ -148,6 +168,8 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
             match.stop("30 分钟未进入拍卖，已停止" if waiting else "本局已到 10 分钟时限")
             break
         current = binding.target() if binding else desk.foreground()
+        if not current or (window and current != window):
+            show_rush(None)
         if window and current != window:
             if binding and not current and binding.reconnect(window):
                 reader.reset_match()
@@ -179,9 +201,12 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
         window = current
         frame = (binding or desk).capture(window,reader)
         if isinstance(frame, ForegroundChange):
+            show_rush(None)
             window = _recover_startup(desk, window, frame.current, reader, match, play, monitor)
             continue
         if frame is None:
+            show_rush(None)
+            match.last_rush_button = None
             note = (binding or desk).note
             if note:
                 match.last_key = None
@@ -193,6 +218,7 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
         if monitor and play:
             monitor.observe_stage(frame.get('stage'))
         action = match.observe(frame)
+        show_rush(match.rush)
         if play and monitor and match.decision_note:
             token = (match.turn, match.stage, match.decision_note)
             if token not in reported:
@@ -230,6 +256,8 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                 monitor.update(match.status)
             elif not match.started:
                 monitor.update(stage+' · '+match.status)
+            elif stage == "抢拍公示":
+                monitor.update("有人抢拍，暂停点击，等待购买页恢复或进入终拍")
             elif not match.result or not frame.get('stage'):
                 monitor.update(match.status if not match.result else stage)
             else:
@@ -256,10 +284,14 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
         read_at = time.monotonic()
         fresh = desk.capture(window, reader)
         if isinstance(fresh, ForegroundChange):
+            show_rush(None)
             window = _recover_startup(desk, window, fresh.current, reader, match, play, monitor)
             continue
         if fresh is None or match.fingerprint(fresh) != match.fingerprint(frame):
             match.last_key = None
+            show_rush(None)
+            if fresh and fresh.get("stage") == "抢拍公示":
+                match.rush_closed = "notice"
             if fresh is None and monitor:
                 monitor.update(desk.note)
                 monitor.trace('暂停复核', desk.note)
@@ -269,7 +301,9 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                     monitor.trace('复核取消', f'第 {match.turn} 轮 · {action.name} · 点击前画面变化')
                     reported.add(token)
             continue
-        if match.observe(fresh) != action:
+        rechecked = match.observe(fresh)
+        show_rush(match.rush)
+        if rechecked != action:
             continue
         if not desk.click(window, action, read_at):
             note = getattr(desk, "note", "")
@@ -295,6 +329,7 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                 detail += " · " + match.public.note
             monitor.trace('已尝试点击', detail)
         match.acknowledge(action)
+        show_rush(None)
         match.last_key = None
         desk.abort.wait(.5)
     if not match.done:
@@ -575,10 +610,13 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
             reader.auto_match = auto_match
             reader.public_bid = bool(public_cap)
             writer = writer_factory(play=args.play) if recording or emit else discard_event
+            archive = getattr(writer, "path", None) if recording else None
+            beta = Beta.live(ROOMS[args.room][0], AGENT,
+                             archive=archive if isinstance(archive, Path) else None)
             match = Match(partial(predict, use_ai=False), _publish(writer, emit) if emit else writer, args.room,
                           args.max_bid if args.max_bid is not None else 20_000_000,
                           args.clue_budget,auto_match=auto_match,public_bid_cap=public_cap,
-                          low_sample_bid=low_sample_bid)
+                          low_sample_bid=low_sample_bid, play=args.play, beta=beta)
             try:
                 progress = str(index+1) if continuous else f"{index+1}/{args.games}"
                 if emit:
@@ -655,8 +693,9 @@ def main():
     if args.replay:
         print("离线回放 · 不点击，不读写实战库或统计")
         limit = args.max_bid if args.max_bid is not None else 20_000_000
+        beta = Beta.load(ROOMS[args.room][0], AGENT)
         match = Match(partial(predict, use_ai=False), discard_event,
-                      args.room, limit, args.clue_budget, low_sample_bid=args.low_sample_bid)
+                      args.room, limit, args.clue_budget, low_sample_bid=args.low_sample_bid, beta=beta)
         offline(args.replay, ScreenReader(), match)
     else:
         collect(args, predict)

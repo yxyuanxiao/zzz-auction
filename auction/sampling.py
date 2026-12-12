@@ -1,7 +1,8 @@
 """Conditional catalogue sampling with exact arithmetic and soft aggregate evidence."""
 import numpy as np
 from .catalog import A, Q, V, PAD, MASK, GRADES, CATS, prior
-from . import red, packing
+from . import red, packing, extremes, price_support
+from .z_preview import weight_preview
 
 SCORE_BATCH = 2048
 
@@ -118,6 +119,7 @@ def _draw_boards(e, room, rng, size, *, guide=False):
     fixed = np.empty((n,len(e.pools)), dtype=np.int16)
     for i,pool in enumerate(e.pools):
         fixed[:,i] = draw(rng,mass*pool,n)
+    price_support.draw_joint(e.price_plans, fixed, mass, rng)
     seen = np.column_stack([(Q[fixed]==j).sum(1) for j in range(5)])
     w = np.zeros(n)
     total_constraint = k.get(8201)
@@ -143,6 +145,11 @@ def _draw_boards(e, room, rng, size, *, guide=False):
         elif not np.any(remain_prob[Q==j]):
             a[:] = obs
         else:
+            if q in e.grid.grade_min and total_constraint is None:
+                # Keep a quarter of the original proposals. An uncertain
+                # dashed mark must never make a grade mandatory.
+                minimum = np.maximum(e.grid.grade_min[q], obs + e.grid.hidden_min[q])
+                np.maximum(a, minimum, out=a, where=np.arange(n) % 4 != 0)
             if q in e.counts or q in e.domains:
                 d = np.array(sorted(e.counts.get(q) or e.domains[q]))
                 distances = np.abs(a[:,None]-d)
@@ -175,6 +182,8 @@ def _draw_boards(e, room, rng, size, *, guide=False):
     red.condition(e,board,w,p,rng)
     if not np.any(np.isfinite(w)):
         raise ValueError('没有找到兼容的红色组合，请核对线索及完整品类')
+    extremes.condition(e,board,w)
+    price_support.parity(e,board,w)
     return board,w
 
 
@@ -202,10 +211,11 @@ def _per_cell(e,scope,cnt,sizes):
     return areas,target
 
 
-def _score(e,board,w):
+def _score(e,board,w, *, hidden_value=None):
     """Apply the same evidence to a bounded slice, updating its log weights."""
     k,n = e.known,len(board)
     e.grid.weight(board,w)
+    weight_preview(e,board,w)
     area = A[board]
     money = V[board]
     cells = area.sum(1)
@@ -261,6 +271,8 @@ def _score(e,board,w):
     for i,mask in enumerate(e.pools):
         if np.ptp(V[mask])==0:
             locked[:,i] = True
+    for indices, *_ in e.price_plans:
+        locked[:,indices] = True
     adjustable = []
     for mask,target in updates:
         fixed_sum = (money*(mask & locked)).sum(1)
@@ -283,21 +295,39 @@ def _score(e,board,w):
             wanted = np.array([by_total[price] for price in tgt])
             w -= np.minimum(12,2*((area>0).sum(1)-wanted)**2)
         y = tgt
-    return cells,np.clip(y,e.floor,e.ceiling)
+    y = np.clip(y,e.floor,e.ceiling)
+    if hidden_value is not None:
+        # The prefix is exactly the solid outlines. Split *after* fitting
+        # overlapping group totals. Respect known prices when a whole-box
+        # target subsequently corrects the sum.
+        # price_support.reserve may append a proven but still unlocated
+        # item. It belongs to the hidden part despite having a fixed slot.
+        n = len(e.state.get("items", ()))
+        fixed = (money * locked).sum(1)
+        variable = np.maximum(money.sum(1) - fixed, 0)
+        free_hidden = (money[:, n:] * ~locked[:, n:]).sum(1)
+        share = np.divide(free_hidden, variable, out=np.zeros_like(variable), where=variable > 0)
+        hidden_value[:] = ((money[:, n:] * locked[:, n:]).sum(1)
+                           + np.maximum(y-fixed, 0) * share)
+    return cells,y
 
 
-def sample(e, room, rng, size=4096, *, guide=False):
+def sample(e, room, rng, size=4096, *, guide=False, parts=None):
     board,w = _draw_boards(e,room,rng,size,guide=guide)
     # Keep the draw order, packing pass and resampling global. Intermediate
     # per-item prices, masks and fitting arrays only need one batch at a time.
     cells = np.empty(len(board),dtype=np.int64)
     y = np.empty(len(board),dtype=float)
+    hidden = np.empty_like(y) if parts is not None else None
     for offset in range(0,len(board),SCORE_BATCH):
         part = slice(offset,offset+SCORE_BATCH)
-        cells[part],y[part] = _score(e,board[part],w[part])
+        cells[part],y[part] = _score(e,board[part],w[part],
+                                    hidden_value=None if hidden is None else hidden[part])
     weights = np.exp(w-w.max())
     weights /= weights.sum()
     weights = packing.condition(e,board,cells,weights)
     effective = 1/np.sum(weights**2)
     select = draw(rng,weights,size)
+    if parts is not None:
+        parts["hidden_value"] = hidden[select]
     return board[select], y[select], effective

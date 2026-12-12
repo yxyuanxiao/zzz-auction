@@ -6,6 +6,10 @@ import re
 import sys
 from pathlib import Path
 
+from .extremes import extreme_receipt
+from .rush_button import rush_available
+from .z_preview import mark_z_preview
+
 ROOT = Path(__file__).resolve().parents[1] / "references" / "auction-price-solver"
 # Pin only the parts of the external reader used below. Do not run its launcher.
 HASHES = {
@@ -260,6 +264,8 @@ class ScreenReader:
             r["roles"][0] = "叶瞬光"
         if stage in ("线索购买", "公共线索", "线索拍卖"):
             _retry_clue_amounts(im, self.reader.reader, r)
+            if r.get("turn") in (2, 3, 4) and r.get("fee"):
+                r["rush_available"] = rush_available(im, self.reader.reader)
         if stage == "最终拍卖" and r.get("wallet") is None:
             # The drawer can leave the final-auction title visible. Never
             # replace the saved pre-bid board with a partially occluded one.
@@ -338,7 +344,11 @@ class ScreenReader:
                 if fields == {"轮廓", "品质"}})
         if stage:
             r["revealed_ids"], r["category_reveals"] = confirmed_effects(self.module, r)
+            clue = extreme_receipt(r)
+            if clue:
+                r["extreme_card"] = clue
         for offer in r.get("offers", ()):
+            mark_z_preview(offer)
             offer.pop("text", None)
         for m in marks:
             if m["id"] in self.prices:
@@ -349,7 +359,7 @@ class ScreenReader:
                 "final", "total", "own_won", "net", "own_expense", "final_ready",
                 "selected", "available", "confirm", "confirm_bid", "shop_seconds",
                 "can_continue", "own_category_banner", "unobscured", "skill_categories",
-                "revealed_ids", "category_reveals")
+                "revealed_ids", "category_reveals", "extreme_card", "rush_available")
         frame = json.loads(json.dumps({k: r[k] for k in keys if k in r},
                                       default=lambda value: value.item()))
         if self.auto_match:

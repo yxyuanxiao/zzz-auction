@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QMessageBox, QSizeGrip, QVB
 
 from auction.metadata import LOG
 from auction.bidding import selected_quantile
+from auction.rush import VERDICTS
 from panel_form import Preferences
 from panel_history import recent_matches
 from panel_runner import Runner
@@ -81,7 +82,7 @@ class Assistant(QWidget, Views):
         self.f8.activated.connect(self.stop)
 
     def reset_view(self):
-        self.snap = self.end = None
+        self.snap = self.end = self.live_rush = None
         self.status = self.advice = self.decision = self.game = ""
 
     def header(self):
@@ -170,7 +171,7 @@ class Assistant(QWidget, Views):
         if small:
             self.full_size = self.size()
             self.setMinimumSize(352, 300)
-            self.resize(358, 406)
+            self.resize(358, 468)
         else:
             self.setMinimumSize(414, 490)
             self.resize(self.full_size)
@@ -325,6 +326,8 @@ class Assistant(QWidget, Views):
         choice = "暂停" if s.low_sample_bid == "pause" else s.low_sample_bid.upper()
         stack.addLayout(row(self.tip("终拍策略"), None,
                             self.text(f"常规 P25   ·   低样本 {choice}", bold=True, wrap=False)))
+        stack.addLayout(row(self.badge("AI 预测  Beta", "blue", "sky"),
+                            self.tip("隐藏件数与价值、对手报价、估价可信度")))
         if s.play:
             for name, value, unit in (("公共线索上限", s.public_bid_cap, "张"), ("终拍上限", s.max_bid, "局")):
                 stack.addLayout(row(self.tip(name), None, self.text(f"{money(value)} / {unit}" if value else "关闭", bold=True)))
@@ -368,10 +371,17 @@ class Assistant(QWidget, Views):
                 stack.addLayout(row(self.tip("箱值 P50"), None, self.text(money(result.get("median")), "ink", 18, True, False)))
                 title = f"低样本上限  ·  {quantile}" if quantile else "数学上限"
                 stack.addLayout(row(self.tip(title), None, self.text(cap, "bad" if paused else "accent" if quantile else "good", 17, True, False)))
+                if self.live_rush:
+                    hint = self.live_rush
+                    verdict = VERDICTS.get(hint["decision"], "待核实")
+                    color = "good" if hint["decision"] == "consider" else "blue"
+                    stack.addWidget(self.text(f"AI 抢拍  ·  {verdict}    费用 {money(hint.get('fee'))}", color, 13, True))
+                    stack.addWidget(self.tip(hint["reason"]))
                 if paused:
                     stack.addWidget(self.tip(str(paused[0]), "bad"))
                 elif self.advice or self.decision:
                     stack.addWidget(self.text(self.advice or self.decision, "accent", 13, True))
+                self.compact_beta(stack, result.get("beta"))
             elif not self.busy and s.play:
                 stack.addWidget(self.tip(f"个人 {money(s.clue_budget)} / 局   ·   公共 {money(s.public_bid_cap)} / 张"))
                 stack.addWidget(self.tip(f"终拍上限 {money(s.max_bid)} / 局"))
@@ -390,7 +400,7 @@ class Assistant(QWidget, Views):
         if self.snap:
             if not current:
                 page.stack.addWidget(self.tip("上次拍前快照  ·  非实时建议"))
-            self.snapshot(page, self.snap, not current)
+            self.snapshot(page, self.snap, not current, self.live_rush if current else None)
             if self.end:
                 self.final_board(page, self.end)
         if not self.busy or not self.snap:
@@ -493,6 +503,8 @@ class Assistant(QWidget, Views):
                         reset = True
             elif kind == "decision":
                 self.decision = value
+            elif kind == "rush":
+                self.live_rush = value
             elif kind == "advice":
                 self.advice = value
             elif kind == "error":

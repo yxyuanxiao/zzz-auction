@@ -9,15 +9,18 @@ from tempfile import TemporaryDirectory
 from . import _record
 from .metadata import DATA, LOG, AGENTS, ROOMS
 from .boards import save_crop, training_board
+from .receipts import receipt_issue, verified_bid
 
 SCHEMA = 1
 STATE = ('room','agent','round','items','known','complete_cats','complete_grades','revealed_ids',
-         'category_reveals','category_counts','group_facts','partial','spent','options','costs')
-RESULT = ('mean','median','low','high','bid_cap','effective_samples','mode','warnings','ranking',
-          'deductions','engine','packing','layout','candidates','low_sample_caps','low_sample_bid')
+         'category_reveals','category_counts','group_facts','partial','spent','options','costs',
+         'extremes','z_preview')
+RESULT = ('mean','median','low','p25','high','bid_cap','effective_samples','mode','warnings','ranking',
+          'deductions','engine','packing','layout','candidates','low_sample_caps','low_sample_bid','beta')
 DETAILS = ('stage','offers','confirmed_clues','stats','final','action','selected_clue',
            'selected_cost','slot','submitted_bid','confirmed_bid','won','net','expense',
-           'shop_seconds','next_preview','spend_read','balance_read','can_continue','confirm_bid')
+           'shop_seconds','next_preview','spend_read','balance_read','can_continue','confirm_bid',
+           'rush','rush_closed')
 
 
 def subset(obj, keys):
@@ -147,7 +150,8 @@ def snapshot(row):
     return dict(ts=row['ts'],seq=row.get('seq'),stage=row.get('stage'),
                 state=subset(row['state'],STATE),result=subset(row['result'],RESULT),
                 offers=row.get('offers',[]),confirmed_clues=row.get('confirmed_clues',[]),
-                final=row.get('final',{}),**subset(row,('stats','confirmed_bid','shop_seconds')))
+                final=row.get('final',{}),**subset(row,('stats','confirmed_bid','shop_seconds',
+                                                        'rush','rush_closed')))
 
 
 def _gain(before, hit):
@@ -167,12 +171,17 @@ def _gain(before, hit):
                 category_counts={k:v for k,v in after.get('category_counts',{}).items()
                                  if k not in before.get('category_counts',{})},
                 revealed_ids=sorted(set(after.get('revealed_ids',[]))-set(before.get('revealed_ids',[]))),
+                extremes=[m for m in after.get('extremes',[]) if m not in before.get('extremes',[])],
                 items=[m for m in after.get('items',[]) if m not in before.get('items',[])],
                 partial=[m for m in after.get('partial',[]) if m not in before.get('partial',[])])
 
 
 def classify(mid, rows):
     report = dict(match_id=mid,events=len(rows),status='rejected',reason='',samples=0)
+    # Keep the final personal bid in the audit only, never in earlier features.
+    price = max((p for row in rows if (p := verified_bid(row))), default=None)
+    if price:
+        report['confirmed_bid'] = price
     def reject(why):
         report['reason'] = why
         return report,[],[]
@@ -181,6 +190,10 @@ def classify(mid, rows):
         report.update(status='incomplete',reason=rows[-1].get('reason') or '缺少已核实的结算')
         return report,[],[]
     end, label = endpoints[0]
+    for _, receipt in endpoints:
+        issue = receipt_issue(receipt)
+        if issue:
+            return reject(issue)
     amount = label.get('actual')
     if type(amount) not in (int,float) or not 0<amount<100_000_000 or amount%50:
         return reject('箱值无效')

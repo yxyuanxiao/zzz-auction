@@ -199,6 +199,56 @@ class WindowTests(unittest.TestCase):
             self.assertNotIn("2,300,000", self.display())
             self.assertFalse(self.log.exists())
 
+    def test_beta_cards_use_only_the_forecast_that_was_available_then(self):
+        row = snap()
+        row["result"]["beta"] = dict(
+            hidden_count=dict(estimate=13, base=15, support=14),
+            hidden_value=dict(estimate=891000, base=992000, support=14),
+            opponent=dict(rival_bid=2462000, pressure=.61, support=38),
+            confidence=dict(rate=.45, support=14, error=.28))
+        end = dict(row, event="settlement", actual=2210000, result={})
+        self.log.write_text("".join(json.dumps(x)+"\n" for x in (row, end)), encoding="utf8")
+        w = self.open()
+        w.go(1)
+        w.review(w.matches[0])
+        for phrase in ("拍前 AI 预测", "Beta", "13 件", "891,000", "数学 992,000", "2,462,000", "61%", "45%"):
+            self.assertIn(phrase, self.display())
+        w.start()
+        self.send(("game", "1"), ("row", row), ("status", "记录中 · 第 3 轮 · 线索购买"))
+        self.assertIn("估价可信度", self.display())
+        w.toggle_compact()
+        for phrase in ("AI Beta", "13 件", "891,000", "2,462,000", "45%"):
+            self.assertIn(phrase, self.display())
+        self.send(("game", "2"), ("row", snap()), ("status", "记录中 · 第 3 轮 · 线索购买"))
+        self.assertNotIn("891,000", self.display())
+
+    def test_rush_full_compact_and_history_do_not_reuse_stale_advice(self):
+        hint = dict(decision="consider", fee=100000, cap=2000000, rate=.21, scope="phase",
+                    reason="抢拍优势通过复核", rival_bid=1512000, delta=56000)
+        row = dict(snap(), rush=hint)
+        row["result"].update(warnings=[], bid_cap=2000000)
+        end = dict(row, event="settlement", actual=2210000)
+        self.log.write_text("".join(json.dumps(x)+"\n" for x in (row, end)), encoding="utf8")
+        w = self.open()
+        w.go(1)
+        w.review(w.matches[0])
+        self.assertIn("AI 抢拍回顾", self.display())
+        w.start()
+        self.send(("game", "1"), ("row", row), ("status", "记录中 · 第 3 轮 · 线索购买"),
+                  ("rush", hint))
+        for token in ("AI 抢拍建议", "21%", "1,512,000", "+56,000", "不会自动抢拍"):
+            self.assertIn(token, self.display())
+        w.toggle_compact()
+        self.assertIn("可考虑抢拍", self.display())
+        self.send(("rush", None))
+        self.assertNotIn("可考虑抢拍", self.display())
+        w.toggle_compact()
+        self.assertNotIn("AI 抢拍建议", self.display())
+        self.send(("rush", hint), ("status", "有人抢拍，暂停点击"))
+        self.assertNotIn("可考虑抢拍", self.display())
+        self.send(("game", "2"))
+        self.assertIsNone(w.live_rush)
+
     def test_replay_not_mixed_with_new_session(self):
         end = dict(snap(), event="settlement", actual=2210000, net=-35000, won=False)
         self.log.write_text("".join(json.dumps(x)+"\n" for x in (snap(), end)),encoding="utf8")

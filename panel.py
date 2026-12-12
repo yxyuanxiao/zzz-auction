@@ -25,6 +25,7 @@ from decimal import Decimal, InvalidOperation
 from tkinter import messagebox, ttk
 
 from auction import DATA, LOG, predict, record
+from auction.beta import Beta, summary as beta_summary
 from auction.boards import load_crop
 from auction.metadata import GRADES, GROUPS
 from panel_history import auto_events
@@ -911,9 +912,11 @@ class Panel:
             heading = "手填模式"
         subtitle = "历史估价" if historical else r.get("mode", "等待数据")
         self.mode.config(text=f"{heading}   /   {subtitle}", fg=color)
+        deductions = list(r.get("deductions") or [])
+        if r.get("beta"):
+            deductions.insert(0, beta_summary(r["beta"]))
         self.price.config(text=amount(r.get("mean")), fg=QUIET if historical else LIME,
-                          cursor="hand2" if r.get("deductions") else "")
-        deductions = r.get("deductions") or []
+                          cursor="hand2" if deductions else "")
         if deductions != self.deductions:
             self.deductions = deductions
             self.more.config(text=f"推断明细  {len(deductions)} ›" if deductions else "",
@@ -997,7 +1000,8 @@ class Panel:
         self.render()
         self.notify("正在估算整箱价值与候选线索…", MINT)
         self.calc.config(state="disabled")
-        self.future = self.pool.submit(predict, self.state)
+        beta = Beta.load(self.state["room"], self.state["agent"])
+        self.future = self.pool.submit(predict, self.state, beta=beta)
         self.root.after(50, self.check_result)
 
     def check_result(self):

@@ -29,6 +29,8 @@ $python = ".\.venv\Scripts\python.exe"
 
 ## 改动从哪里开始
 
+四项 AI 预测 Beta 由 `auction/beta.py` 组合，隐藏量复用同批数学采样，按整局留一验证。运行 `python -X utf8 beta_train.py` 会读取本机已核验档案并替换该场次的 Beta 模型。测试时用临时文件。未开启采集时只读已训练模型与参考库，旧快照不补写预测。改动预测后，对照启用前后的估价、排名、限价和模拟操作，确保建议不会改变付款。
+
 | 任务 | 入口和验证重点 |
 | --- | --- |
 | 估价、选卡 | 从 `auction.predict` 跟到 `evidence.py`、`sampling.py` 和 `information.py`。用固定的 `seed` 和 `samples` 对照同一输入的估价、警告和线索排名。 |

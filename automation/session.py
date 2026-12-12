@@ -1,13 +1,18 @@
 """Pure one-match policy, shared by the screen reader and offline tests."""
 from dataclasses import dataclass
+from functools import partial
 import json
 import re
 from uuid import uuid4
 
 from auction.boards import CATALOG, consensus
 from auction.bidding import DEFAULT_LOW_SAMPLE_BID, final_policy, next_quote, selected_quantile
+from auction.receipts import verified_bid
+from auction.rush import advice as rush_advice
 from .clue_costs import ClueCosts
+from .extremes import ExtremeEvidence
 from .skill import CATEGORIES, SkillEvidence, partial_cells
+from .z_preview import z_preview
 
 AGENT = "叶瞬光"
 ROOMS = {"新贵场": (50000, 3000, 250000), "富豪场": (100000, 6000, 500000)}
@@ -112,6 +117,16 @@ def board(marks):
     return result, max(used, default=0)
 
 
+def own_final_bid(final, *, include_zero=False):
+    """A visible 1P zero is useful for comparison, never a paid bid receipt."""
+    seats, bids = final.get("seats"), final.get("bids")
+    if not isinstance(seats, (list, tuple)) or not isinstance(bids, (list, tuple)) or len(seats) != len(bids):
+        return
+    prices = [value for seat, value in zip(seats, bids) if type(seat) is int and seat == 1]
+    if len(prices) == 1 and type(prices[0]) is int and prices[0] >= (0 if include_zero else 1):
+        return prices[0]
+
+
 def metadata(frame):
     """Explicit allowlist. Never persist raw OCR text, screenshots or balances."""
     stage = frame["stage"]
@@ -131,8 +146,7 @@ def metadata(frame):
     f = frame.get("final", {})
     final = {k: f[k] for k in ("highest", "preview", "step", "left", "leading", "seconds")
              if k in f}
-    own_bid = next((v for seat, v in zip(f.get("seats", []), f.get("bids", []))
-                    if seat == 1 and v and v > 0), None)
+    own_bid = own_final_bid(f)
     return dict(stage=stage, offers=offers, confirmed_clues=confirmed, stats=stats,
                 spend_read=type(frame.get("spent")) is int, balance_read=type(frame.get("wallet")) is int,
                 can_continue=bool(frame.get("can_continue")), confirm_bid=bool(frame.get("confirm_bid")),
@@ -165,12 +179,17 @@ class Match:
     """Accept only repeated observations. The caller explicitly acknowledges clicks."""
 
     def __init__(self, predict, record, room="新贵场", max_bid=0, clue_budget=12000,
-                 *, auto_match=False, public_bid_cap=0, low_sample_bid=DEFAULT_LOW_SAMPLE_BID):
-        self.predict, self.writer = predict, record
+                 *, auto_match=False, public_bid_cap=0, low_sample_bid=DEFAULT_LOW_SAMPLE_BID,
+                 play=False, beta=None):
+        self.beta = beta
+        self.predict = partial(predict, beta=beta) if beta is not None else predict
+        self.writer = record
         self.room_name, self.auto_match = room, auto_match
         self.room, self.cost, self.step = ROOMS[room]
         self.max_bid, self.clue_budget = max_bid, clue_budget
         self.low_sample_bid = low_sample_bid
+        self.rush_limit = max_bid if play else None
+        self.rush = self.rush_closed = self.last_rush_button = None
         self.public = None
         if public_bid_cap:
             from .public_bids import PublicBids
@@ -190,6 +209,7 @@ class Match:
         self.items = []
         self.partial = []
         self.skill = SkillEvidence()
+        self.extremes = ExtremeEvidence()
         self.rejected_cats = frozenset()
         self.actions = set()
         # Lobby actions stay in actions for the foreground safety check.
@@ -245,7 +265,9 @@ class Match:
         # settlement number or button state invalidates the candidate action.
         # Verify the two receipt grids separately. Animation in the warehouse
         # must not prevent pairing an otherwise stable, confirmed amount.
-        ignored = ("shop_seconds", "final", "settlement_board", "_board_png")
+        # Check the advisory-only button independently. Its animation must
+        # not invalidate an unrelated purchase or change the click policy.
+        ignored = ("shop_seconds", "final", "settlement_board", "_board_png", "rush_available")
         key = {k: v for k, v in frame.items() if k not in ignored} | {
             "final": {k: v for k, v in frame.get("final", {}).items() if k != "seconds"}}
         # Opponent portraits animate independently of our own seat.
@@ -369,11 +391,21 @@ class Match:
         self.status = f"叶瞬光 · {venue} · 等待可用的匹配按钮"
         return button("开始匹配",frame.get("match_button"),self.room)
 
+    def _read_bid(self, key):
+        f = key.get("final", {})
+        return verified_bid(dict(event="snapshot", stage=key.get("stage"),
+                                 state=dict(room=self.room, round=5), final=f,
+                                 confirmed_bid=own_final_bid(f)))
+
     def observe(self, frame):
         self.decision_note = ""
+        self.rush = None
         if self.done:
             return
         stage = frame.get("stage")
+        if stage == "抢拍公示":
+            self.rush_closed = "notice"
+        previous_button, self.last_rush_button = self.last_rush_button, frame.get("rush_available")
         key = self.fingerprint(frame)
         if stage in ROUND_STAGES | {"最终拍卖","线索记录","表格","查看盘面"}:
             self._verify_identity(key)
@@ -386,6 +418,9 @@ class Match:
         if stage == "结算":
             if frame.get("final_ready"):
                 self.settle(frame)
+            return
+        if stage == "抢拍公示":
+            self.status = "有人抢拍，暂停点击，等待核实购买页或终拍画面"
             return
         if stage in ("角色选择", "选场", "匹配中", "匹配成功"):
             return self._lobby(frame)
@@ -429,6 +464,8 @@ class Match:
             self.known[k] = value
         # SkillEvidence and metadata must see the same filtered rows.
         frame = dict(frame, stats=stats)
+        if previous_button is not self.last_rush_button:
+            frame["rush_available"] = None
         if stage in ("线索记录", "表格"):
             turn = self.turn
         else:
@@ -438,7 +475,7 @@ class Match:
         if turn < self.turn:
             self.stop("回合倒退，停止以免混入下一局")
             return
-        self.turn = turn
+        previous_turn, self.turn = self.turn, turn
         spent = None if stage in ("线索记录", "表格") else frame.get("spent")
         if spent is not None and (type(spent) is not int or spent < 0):
             self.status = "累计投入读数无效，等待复核"
@@ -447,6 +484,14 @@ class Match:
             self.stop("累计投入回退，停止以免混入下一局")
             return
         if stage in ROUND_STAGES or stage == "最终拍卖":
+            # A fee can appear in the counter before a notice or disabled
+            # button. A jump is only a reason to suppress the hint, never
+            # proof of who initiated, nor an extra charge in the ledger.
+            if (not self.rush_closed and stage in ROUND_STAGES and turn in (2, 3, 4)
+                    and previous_turn == turn and spent is not None
+                    and self.costs.screen_total is not None
+                    and spent - self.costs.screen_total >= self.room*(5-turn)):
+                self.rush_closed = "possible_payment"
             self.costs.observe(frame, turn)
             self.spent = self.costs.total
         try:
@@ -468,6 +513,19 @@ class Match:
         self.decision_note = reason
         self.status += " · " + reason
 
+    def _estimate(self, state):
+        try:
+            return self.predict(state)
+        except ValueError:
+            if not state.get("extremes"):
+                raise
+            # The link to a changed rectangle is less certain than observed
+            # facts. Disable it only if removing just that inference succeeds.
+            result = self.predict({k:v for k,v in state.items() if k != "extremes"})
+            state.pop("extremes")
+            self.extremes.rejected = True
+            return result
+
     def decide(self, frame):
         stage = frame["stage"]
         if self.public is not None:
@@ -478,10 +536,12 @@ class Match:
             if category in CATEGORIES:
                 self.category_reveals.setdefault(category,set()).update(fields)
         complete_grades = []
+        fresh = False
         if frame.get("marks") and stage not in ("表格", "线索记录"):
             items, bound = board(frame["marks"])
             if items and len(items) >= len(self.items):
                 self.items = items
+                fresh = True
                 self.known["min_cells"] = max(bound, self.known.get("min_cells", 0))
             self.partial = partial_cells(frame["marks"], self.items)
             if (frame.get("unobscured") and items and self.items==items
@@ -501,6 +561,11 @@ class Match:
                  "complete_cats": complete, "partial": self.partial,
                  "costs": {str(o["id"]): o["cost"] for o in offers},
                  "options": list(dict.fromkeys(o["id"] for o in offers))}
+        extremes = self.extremes.observe(frame, self.turn, self.items, self.partial, fresh)
+        if extremes:
+            state["extremes"] = extremes
+        if (self.state or {}).get("z_preview") or z_preview(frame):
+            state["z_preview"] = True
         groups = {scope: values.copy() for scope, values in self.group_facts.items() if values}
         if groups:
             state["group_facts"] = groups
@@ -516,7 +581,7 @@ class Match:
         if (state != self.state or self.result is None
                 or self.rejected_cats != self.skill.rejected):
             try:
-                result = self.predict(state)
+                result = self._estimate(state)
             except ValueError:
                 if not complete and not complete_grades:
                     raise
@@ -526,10 +591,13 @@ class Match:
                     self.skill.reject(cat)
                 state["complete_cats"] = []
                 state.pop("complete_grades",None)
-                result = self.predict(state)
+                result = self._estimate(state)
                 if complete_grades:
                     result = dict(result, warnings=[*result.get("warnings", []),
                                   "品质轮廓与其他线索冲突，暂停自动付款"], bid_cap=0)
+            if self.extremes.rejected:
+                result = dict(result, warnings=[*result.get("warnings", []),
+                              "极值卡与其他线索无法共同验证，已解除定位约束，暂停自动付款"], bid_cap=0)
             if self.skill.rejected:
                 cats = "、".join(sorted(self.skill.rejected))
                 result = dict(result, warnings=[*result.get("warnings", []),
@@ -553,6 +621,18 @@ class Match:
         if state["complete_cats"]:
             self.status += " · 整类已核实 " + "、".join(state["complete_cats"])
         extra = metadata(frame)
+        extra["confirmed_bid"] = self._read_bid(frame) if is_final else None
+        if self.beta is not None and self.result.get("beta"):
+            # The same board can have new rival bids or a different P50
+            # fallback threshold. Refresh only the advisory side of the row.
+            self.result = dict(self.result, beta=self.beta.refresh(
+                state, self.result, self.result["beta"], extra))
+        self.rush = rush_advice(state, self.result, frame, limit=self.rush_limit,
+                                closed=self.rush_closed)
+        if self.rush:
+            extra["rush"] = self.rush
+        if self.rush_closed:
+            extra["rush_closed"] = self.rush_closed
         # Re-read volatile controls for safety, but don't create a snapshot per
         # second. A changed offer, bid, quota, item, stat or receipt still counts.
         token = json.dumps([state, self.fingerprint(extra), self.result.get("warnings", [])],
