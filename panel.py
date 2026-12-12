@@ -1,4 +1,20 @@
-"""Manual auction HUD and read-only viewer for the live collector."""
+"""Unified desktop entry point. The optional manual calculator still uses Tk."""
+import sys
+
+
+if __name__ == "__main__" and "--manual" not in sys.argv:
+    try:
+        from assistant_ui import main
+        main()
+    except Exception as exc:
+        if sys.stderr is not None:
+            raise
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            0, f"启动失败。{exc}\n请检查虚拟环境，安装 requirements.txt 并准备图鉴。", "拍卖助手", 16)
+        sys.exit(1)
+    sys.exit()
+
 import json
 import time
 import tkinter as tk
@@ -9,7 +25,9 @@ from decimal import Decimal, InvalidOperation
 from tkinter import messagebox, ttk
 
 from auction import DATA, LOG, predict, record
+from auction.boards import load_crop
 from auction.metadata import GRADES, GROUPS
+from panel_history import auto_events
 
 
 BG, CARD, FIELD, EDGE = "#14181c", "#20272c", "#2b343b", "#3c484f"
@@ -104,34 +122,6 @@ def clue_value(i, text):
         return grade
     return parse_number(text, title(i), digits=2 if i == 8002 or i >= 8502 else 0)
 
-
-def auto_events(path):
-    """Scan backwards in chunks. Skip partial writes and manual entries."""
-    try:
-        with path.open("rb") as f:
-            pos = f.seek(0, 2)
-            suffix = b""
-            while pos:
-                size = min(pos, 65536)
-                pos -= size
-                f.seek(pos)
-                lines = (f.read(size) + suffix).split(b"\n")
-                suffix = lines.pop(0) if pos else b""
-                for line in reversed(lines):
-                    if not line.strip():
-                        continue
-                    try:
-                        row = json.loads(line)
-                    except (ValueError, UnicodeError):
-                        continue
-                    if not isinstance(row, dict) or row.get("source") == "panel" or row.get("event") == "stop":
-                        continue
-                    if (row.get("source") in (None,"screen") and isinstance(row.get("state"),dict)
-                            and isinstance(row.get("result"),dict)
-                            and row.get("event") in (None,"snapshot","action","settlement")):
-                        yield row
-    except FileNotFoundError:
-        pass
 
 def latest_auto(path):
     return next(auto_events(path),None)
@@ -567,7 +557,8 @@ class Panel:
         r = line(p, (7, 1))
         self.totals = label(r, color=LIME, size=15, bold=True)
         self.totals.pack(side="left")
-        label(r, "自动刷新", QUIET, 12).pack(side="right")
+        self.board_image = button(r, "结算实图", self.show_receipt, state="disabled")
+        self.board_image.pack(side="right")
         self.pending = label(p, color=QUIET, size=12)
         self.pending.pack(fill="x", pady=2)
         self.profiles = listing(p, 2)
@@ -591,6 +582,33 @@ class Panel:
         self.copy_button.config(text="已复制")
         self.root.after(1500, lambda: self.copy_button.config(text="复制路径"))
 
+    def show_receipt(self):
+        row = self.auto or {}
+        board = row.get("settlement_board")
+        if row.get("event")!="settlement" or not isinstance(board,dict):
+            return
+        try:
+            image = tk.PhotoImage(master=self.root, data=load_crop(LOG.parent,board.get("image")),format="png")
+        except (OSError, ValueError, tk.TclError):
+            self.log_detail.config(text="结算实图缺失或校验失败，仍可查看箱值。")
+            return
+        popup = tk.Toplevel(self.root, bg=BG)
+        popup.title("结算实图 · " + str(row.get("ts",""))[:19].replace("T"," "))
+        popup.transient(self.root)
+        popup.resizable(False,False)
+        caption = f"结算箱值 {amount(row.get('actual'))}   ·   "
+        if board.get("status")=="complete":
+            caption += (f"{len(board['items'])} 件 / {board['occupied_cells']} 格"
+                        f"   ·   已辨认名称 {board.get('identified',0)} 件")
+        else:
+            caption += "布局未核实，仅用于复查"
+        label(popup, caption, MINT, 13, True).pack(pady=(12,6))
+        popup.image = image
+        # Release the Tk image while its interpreter and GUI thread are alive.
+        popup.bind("<Destroy>", lambda event: setattr(popup, "image", None)
+                   if event.widget is popup else None, add="+")
+        tk.Label(popup, image=image, borderwidth=0).pack(padx=12, pady=(0,12))
+
     def refresh_progress(self):
         path = self.dataset / "summary.json"
         try:
@@ -607,7 +625,7 @@ class Panel:
                 profiles.append(f"  {profile['agent']}    {room}     已配对 {int(profile['matches'])} 局"
                                 f"     可训练 {int(profile['samples'])} 轮")
             self.totals.config(text=f"已配对 {ready:,} / {total:,} 局     可训练 {samples:,} 轮", fg=LIME)
-            self.pending.config(text=f"未结算 {pending:,} 局     异常 {rejected:,} 局     ·     按代理人与场次统计有效对局",
+            self.pending.config(text=f"完整结算棋盘 {int(data.get('boards',0)):,} 局     未结算 {pending:,} 局     异常 {rejected:,} 局",
                                 fg=GOLD if rejected else QUIET)
             pos = self.profiles.yview()[0]
             self.profiles.delete(0, "end")
@@ -1064,12 +1082,20 @@ class Panel:
         stage = state.get("round", row.get("round"))
         stage_name = "最终竞拍" if stage == 5 else f"第 {stage} 回合" if stage else ""
         event = row.get("event")
+        board = row.get("settlement_board")
+        has_image = event=="settlement" and isinstance(board,dict) and board.get("image")
+        self.board_image.config(state="normal" if has_image else "disabled")
         match = self.heartbeat[3]
         self.live_record = bool(index==0 and match and row.get("match_id") == match
                                 and event != "settlement" and row.get("actual") is None)
         if event == "settlement" or row.get("actual") is not None:
             name = "结算"
             detail = f"实际总价  {amount(row.get('actual'))}      成交价  {amount(row.get('bid'))}"
+            if isinstance(board,dict):
+                status = "布局已核实" if board.get("status")=="complete" else "布局未核实"
+                detail = f"实际总价  {amount(row.get('actual'))}     {status}"
+                if not has_image:
+                    detail += " · 无实图"
             if row.get("net") is not None:
                 detail += f"      净收益  {amount(row['net'])}"
         elif event == "action" or row.get("selected_clue"):
@@ -1187,5 +1213,6 @@ class Panel:
 
 if __name__ == "__main__":
     window = tk.Tk()
-    Panel(window)
+    manual = Panel(window)
+    manual.show(0)
     window.mainloop()

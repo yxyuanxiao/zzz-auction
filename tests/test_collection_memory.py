@@ -44,7 +44,7 @@ class ExportTests(TestCase):
         summary = collection.rebuild(self.path)
         self.assertEqual(self.path.read_bytes(),original)
         self.assertEqual(summary,dict(matches=3,complete=2,incomplete=1,rejected=0,
-                                      samples=3,decisions=3,damaged_lines=[3,9],
+                                      samples=3,decisions=3,boards=0,damaged_lines=[3,9],
                                       profiles=[dict(room=50000,agent='叶瞬光',matches=2,samples=3)]))
         self.assertEqual(json.loads((self.dataset/'summary.json').read_bytes()),summary)
         self.assertEqual([(r['match_id'],r['events']) for r in self.exported('quality')],
@@ -90,5 +90,5 @@ class ExportTests(TestCase):
 
     def test_missing_log_exports_empty_files(self):
         self.assertEqual(collection.rebuild(self.path)['matches'],0)
-        for name in ('quality','samples','decisions'):
+        for name in ('quality','samples','decisions','boards'):
             self.assertEqual((self.dataset/(name+'.jsonl')).read_bytes(),b'')

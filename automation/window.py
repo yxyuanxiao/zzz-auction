@@ -44,22 +44,24 @@ class BoundGame:
         self.note = '等待游戏窗口'
         self.last_frame = 0.
 
-    def bind(self, target):
+    def bind(self, target, *, minimum_update_interval=160):
         from windows_capture import WindowsCapture
         import cv2
         self.identity = target[:2]
         self._geometry = (target[2],tuple(self.bounds(target[0])))
         token = self._token = object()
         capture = WindowsCapture(window_hwnd=target[0],cursor_capture=False,
-                                 minimum_update_interval=160)
+                                 minimum_update_interval=minimum_update_interval)
 
         @capture.event
         def on_frame_arrived(frame, capture_control):
+            # An earlier callback delayed by the consumer's lock must not count
+            # as a fresh confirmation of a foreground action.
+            now = time.monotonic()
             with self.lock:
                 if token is not self._token or self.closed or self.abort.is_set():
                     capture_control.stop()
                     return
-                now = time.monotonic()
                 if now < self.retry_at or (self.last_ts is not None and frame.timespan <= self.last_ts):
                     return
                 self.last_ts = frame.timespan
@@ -138,7 +140,7 @@ class BoundGame:
         if self.desk.user.GetWindowRect(hwnd,ct.byref(rect)):
             yield rect.left,rect.top,rect.right,rect.bottom
 
-    def capture(self, identity, reader):
+    def capture(self, identity, reader, *, newer_than=None):
         import cv2
         hwnd = identity[0]
         window = self.desk.window(hwnd)
@@ -156,7 +158,8 @@ class BoundGame:
                 now = time.monotonic()
                 if now < self.retry_at:
                     return None
-                if not packet or now-packet[0]>1.5:
+                if (not packet or now-packet[0]>1.5
+                        or newer_than is not None and packet[0]<=newer_than):
                     if now-self.last_frame>2:
                         self.note = '等待游戏更新画面'
                     return None

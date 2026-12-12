@@ -1,6 +1,6 @@
 """Conditional catalogue sampling with exact arithmetic and soft aggregate evidence."""
 import numpy as np
-from .catalog import A, Q, V, PAD, MASK, GRADES, prior
+from .catalog import A, Q, V, PAD, MASK, GRADES, CATS, prior
 from . import red, packing
 
 SCORE_BATCH = 2048
@@ -13,7 +13,100 @@ def draw(rng, prob, shape):
     return np.searchsorted(cdf, rng.random(shape)*cdf[-1],side='right')
 
 
-def _draw_boards(e, room, rng, size):
+def _category_slots(rng, prob, seen, likelihood, w):
+    """Guide independent Bernoulli slots by the likelihood of their final count.
+
+    For a path under the original catalogue distribution P, propose
+    q(path) = P(path) * L(count) / Z. Apply log(P/q) here, since _score
+    will still evaluate every clue on the actual board. In particular, a
+    rare count must not give every grade vector the same posterior weight.
+    """
+    n, width = prob.shape
+    chosen = np.zeros_like(prob, dtype=bool)
+    # Bound the triangular table even when there are many unobserved items.
+    batch = max(1, 1_000_000 // (width + 1)**2)
+    for start in range(0, n, batch):
+        part = slice(start, start+batch)
+        p = prob[part]
+        rows = np.arange(len(p))
+        # suffix[i][r,k] is E[L | k matches among slots before i].
+        suffix = [None] * (width + 1)
+        suffix[width] = likelihood[seen[part,None] + np.arange(width+1)]
+        for i in reversed(range(width)):
+            rest = suffix[i+1]
+            chance = p[:,i,None]
+            suffix[i] = (1-chance)*rest[:,:-1] + chance*rest[:,1:]
+        count = np.zeros(len(p), dtype=int)
+        for i in range(width):
+            yes = p[:,i] * suffix[i+1][rows,count+1]
+            take = rng.random(len(p)) * suffix[i][rows,count] < yes
+            chosen[part,i] = take
+            count += take
+        w[part] += np.log(suffix[0][:,0]) - np.log(likelihood[seen[part]+count])
+    return chosen
+
+
+def _draw_hidden(e, rng, fixed, rem, mass, w, guide):
+    """Allocate the hidden slots by grade and optionally by category."""
+    n = len(rem)
+    width = int(rem.sum(1).max())
+    extra = np.full((n,width), PAD, dtype=np.int16)
+    # The exact Z solver redraws slots separately. Do not bias a slot
+    # that it can subsequently replace.
+    cats = []
+    if guide and e.red is None and width:
+        cats = [cat for cat in CATS if cat in e.counts and
+                ('avg' in e.groups[cat] or 'count' in e.groups[cat])
+                and mass[MASK[cat]].any()]
+    if cats:
+        grades = np.full((n,width), -1, dtype=np.int8)
+    start = np.zeros(n,dtype=int)
+    for j in range(5):
+        if not rem[:,j].any():
+            continue
+        rows,offset = np.nonzero(np.arange(rem[:,j].max()) < rem[:,j,None])
+        if cats:
+            grades[rows,start[rows]+offset] = j
+        else:
+            extra[rows,start[rows]+offset] = draw(rng,mass*(Q==j),len(rows))
+        start += rem[:,j]
+    if not cats:
+        return extra
+
+    # Each item has just one category. Once a slot is allocated, it is
+    # unavailable to later categories. Other slots use the remaining mass.
+    remaining = mass.copy()
+    counts = np.arange(len(e.pools)+width+1)
+    for cat in cats:
+        pool = remaining * MASK[cat]
+        remaining[MASK[cat]] = 0
+        chance = np.zeros(len(GRADES)+1)  # -1 is an allocated slot or padding
+        for j in range(5):
+            yes, no = pool[Q==j].sum(), remaining[Q==j].sum()
+            if yes:
+                chance[j] = yes/(yes+no)
+        seen = MASK[cat][fixed].sum(1)
+        # Use a positive kernel so that every path in the original model
+        # remains possible, even if a grade vector cannot reach the target.
+        distance = np.abs(counts[:,None]-np.asarray(e.counts[cat])).min(1)
+        if 'count' in e.groups[cat]:
+            penalty = 12.*(distance!=0)
+        else:
+            penalty = 6.*(distance!=0) + np.minimum(12, 2*distance**2)
+        chosen = _category_slots(rng, chance[grades], seen, np.exp(-penalty), w)
+        for j in range(5):
+            take = chosen & (grades==j)
+            if take.any():
+                extra[take] = draw(rng, pool*(Q==j), take.sum())
+        grades[chosen] = -1
+    for j in range(5):
+        take = grades==j
+        if take.any():
+            extra[take] = draw(rng, remaining*(Q==j), take.sum())
+    return extra
+
+
+def _draw_boards(e, room, rng, size, *, guide=False):
     counts, p, _ = prior(room)
     k = e.known
     # Retain correlations between grade counts by sampling entire historical
@@ -77,14 +170,7 @@ def _draw_boards(e, room, rng, size):
     for j in range(5):
         if not np.any(remain_prob[Q==j]):
             rem[:,j] = 0
-    width = int(rem.sum(1).max())
-    extra = np.full((n,width),PAD,dtype=np.int16)
-    start = np.zeros(n,dtype=int)
-    for j in range(5):
-        if rem[:,j].max():
-            rows,offset = np.nonzero(np.arange(rem[:,j].max())<rem[:,j,None])
-            extra[rows,start[rows]+offset] = draw(rng,remain_prob*(Q==j),len(rows))
-        start += rem[:,j]
+    extra = _draw_hidden(e, rng, fixed, rem, remain_prob, w, guide)
     board = np.column_stack((fixed,extra))
     red.condition(e,board,w,p,rng)
     if not np.any(np.isfinite(w)):
@@ -200,8 +286,8 @@ def _score(e,board,w):
     return cells,np.clip(y,e.floor,e.ceiling)
 
 
-def sample(e, room, rng, size=4096):
-    board,w = _draw_boards(e,room,rng,size)
+def sample(e, room, rng, size=4096, *, guide=False):
+    board,w = _draw_boards(e,room,rng,size,guide=guide)
     # Keep the draw order, packing pass and resampling global. Intermediate
     # per-item prices, masks and fitting arrays only need one batch at a time.
     cells = np.empty(len(board),dtype=np.int64)

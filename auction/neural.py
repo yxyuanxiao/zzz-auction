@@ -11,11 +11,26 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
-from .catalog import AGENTS, DATA, ROOMS, ROOT
+from .catalog import AGENTS, CATS, DATA, GRADES, GROUPS, ROOMS, ROOT, normalize_cat
+from .geometry import tile
 
-VERSION = 1
+VERSION = 2
 WIDTH = 6
 MIN_MATCHES = 30
+
+# Preserve the V1 prefix exactly, including the round at index 4. The saved
+# schema also protects against loading weights after a catalogue reordering.
+FEATURE_NAMES = (
+    "log_mean", "median_offset", "interval_width", "interval_skew", "round",
+    "known", "items", "complete_cats", "exact_cells", "cells", "known_per_cell",
+    "count_Z", "count_S", "visible_Z", "visible_S", "visible_price_ratio",
+    "placed_cells", "last_placed_cell", "bottom_cells",
+    *(f"visible_area_{grade}" for grade in GRADES),
+    "partial_cells", "partial_Z", "partial_S", "partial_category",
+    *(f"count_{cat}" for cat in CATS),
+    "constrained_categories", "total_count", "area_Z", "area_S",
+    "log_effective_samples", "warned",
+)
 
 
 def _profile(state):
@@ -30,7 +45,68 @@ def model_path(state):
     return ROOT / "local" / f"residual-{room}-{agent}.json"
 
 
-def _sample(state, result):
+def _visible_features(state, result, known):
+    """Summarize observed outlines and sparse clues, never a solver layout."""
+    placed = set()
+    area = dict.fromkeys(GRADES, 0)
+    complete = set(map(normalize_cat, state.get("complete_cats", [])))
+    counts = dict.fromkeys(complete, 0)
+    for item in state.get("items", []):
+        cat = normalize_cat(item.get("cat"))
+        if cat in complete:
+            counts[cat] += 1
+        w, h = item.get("w"), item.get("h")
+        if not w or not h:
+            continue  # Manual observations can lack the size or position.
+        if item.get("q") in area:
+            area[item["q"]] += int(w) * int(h)
+        if "x" in item and "y" in item:
+            x, y = item["x"], item["y"]
+            tile(x + w - 1, y + h - 1)
+            first = tile(x, y)
+            placed.update(first + 12*j + i for j in range(h) for i in range(w))
+
+    # A dashed cell can be refreshed or carry both a category and a grade.
+    # It does not establish an extra item or the extent of its rectangle.
+    partial, z, s, tagged = set(), set(), set(), set()
+    for mark in state.get("partial", []):
+        try:
+            pos = tile(mark.get("x"), mark.get("y"))
+        except ValueError:
+            continue
+        q = mark.get("q")
+        cat = normalize_cat(mark.get("cat"))
+        if pos in placed or (q not in area and cat not in CATS):
+            continue
+        partial.add(pos)
+        if q == "Z":
+            z.add(pos)
+        if q == "S":
+            s.add(pos)
+        if cat in CATS:
+            tagged.add(pos)
+
+    facts = {(normalize_cat(scope), key): value
+             for scope, entries in state.get("group_facts", {}).items()
+             for key, value in entries.items() if key in ("count", "area", "avg", "total", "per_cell")}
+    facts.update({GROUPS[k]: known[str(k)] for k in GROUPS if str(k) in known})
+    counts.update({cat: value for (cat, key), value in facts.items() if key == "count"})
+    counts.update({normalize_cat(k): v for k, v in state.get("category_counts", {}).items()})
+    constrained = set(counts) | {scope for scope, _ in facts}
+    constrained.update(map(normalize_cat, state.get("category_reveals", {})))
+    ess = result.get("effective_samples")
+    return [
+        len(placed), max(placed, default=-1) + 1, sum(pos >= 96 for pos in placed),
+        *(area[q] for q in GRADES),
+        len(partial), len(z), len(s), len(tagged),
+        *(counts.get(cat, -1) for cat in CATS),
+        len(constrained.intersection(CATS)), known.get("8201", facts.get(("全箱", "count"), -1)),
+        facts.get(("Z", "area"), -1), facts.get(("S", "area"), -1),
+        -1 if ess is None else math.log1p(float(ess)), bool(result.get("warnings")),
+    ]
+
+
+def _sample(state, result, *, version=VERSION):
     """Explicit allowlist, independent of any saved AI output or settlement data."""
     mean, median, low, high = (float(result[k]) for k in ("mean", "median", "low", "high"))
     if mean <= 0 or low < 0 or math.ceil(low) > math.floor(high):
@@ -40,7 +116,7 @@ def _sample(state, result):
     stage = int(state.get("round", 1))
     if stage not in (1, 2, 3, 4, 5):
         raise ValueError("无效的回合")
-    x = np.array([
+    features = [
         math.log(mean), (median - mean) / mean, (high - low) / mean,
         (high + low - 2 * mean) / mean, stage, len(known), len(items),
         len(state.get("complete_cats", [])), "cells" in known,
@@ -48,7 +124,12 @@ def _sample(state, result):
         known.get("8206", -1), known.get("8205", -1),
         sum(i.get("q") == "Z" for i in items), sum(i.get("q") == "S" for i in items),
         sum(float(i.get("price") or 0) for i in items) / mean,
-    ], dtype=float)
+    ]
+    if version == VERSION:
+        features.extend(_visible_features(state, result, known))
+    elif version != 1:
+        raise ValueError("未知的模型版本")
+    x = np.array(features, dtype=float)
     if not np.isfinite(x).all():
         raise ValueError("快照含非有限值")
     return stage, x, mean, math.ceil(low), math.floor(high)
@@ -76,6 +157,12 @@ def _matches(rows):
     matches, profiles = [], set()
     for events in groups.values():
         events.sort()
+        # Legacy panel/replay rows have no event field. For explicit screen
+        # events only a snapshot can be an input and only settlement a label.
+        if any(row.get("event") is not None and
+               (row["event"] == "settlement") != (row.get("actual") is not None)
+               for _, _, row in events):
+            continue
         settled = [e for e in events if e[2].get("actual") is not None]
         if not settled:
             continue
@@ -90,6 +177,8 @@ def _matches(rows):
             for moment, seq, row in events:
                 if (moment, seq) >= (stamp, index):
                     break
+                if row.get("event") not in (None, "snapshot"):
+                    continue
                 state = row["state"]
                 keys.add(_profile(state))
                 stage, x, mean, lo, hi = _sample(state, row["result"])
@@ -186,7 +275,7 @@ def train(rows, path=None):
                   test_used_mae=test_ai if enabled else test_math,
                   enabled=enabled, blend=blend if enabled else 0., candidate_blend=blend)
     path = Path(path) if path is not None else model_path(report)
-    model = dict(report, version=VERSION, catalog=DATA["version"], net=net,
+    model = dict(report, version=VERSION, features=FEATURE_NAMES, catalog=DATA["version"], net=net,
                  stages=sorted({int(row[0][4]) for game in games[:-2*hold] for row in game}))
     payload = json.dumps(model, allow_nan=False, ensure_ascii=False, indent=2)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -209,11 +298,12 @@ def estimate(state, result, path=None, *, cross_stage=False):
         if path.stat().st_size > 512_000:
             return None
         model = json.loads(path.read_text(encoding="utf-8"))
-        if (model["version"] != VERSION or model["catalog"] != DATA["version"]
+        if (model["version"] not in (1, VERSION) or model["catalog"] != DATA["version"]
+                or (model["version"] == VERSION and model.get("features") != list(FEATURE_NAMES))
                 or _profile(state) != _profile(model) or model["enabled"] is not True
                 or not 0 < model["blend"] <= 1 or not model["val_ai_mae"] < model["val_math_mae"]):
             return None
-        stage, x, mean, lo, hi = _sample(state, result)
+        stage, x, mean, lo, hi = _sample(state, result, version=model["version"])
         if not cross_stage and stage not in model.get("stages", []):
             return None
         with np.errstate(invalid="raise", over="raise"):

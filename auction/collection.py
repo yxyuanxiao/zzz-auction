@@ -7,16 +7,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import _record
-from .catalog import DATA, LOG, AGENTS, ROOMS
+from .metadata import DATA, LOG, AGENTS, ROOMS
+from .boards import save_crop, training_board
 
 SCHEMA = 1
 STATE = ('room','agent','round','items','known','complete_cats','complete_grades','revealed_ids',
          'category_reveals','category_counts','group_facts','partial','spent','options','costs')
 RESULT = ('mean','median','low','high','bid_cap','effective_samples','mode','warnings','ranking',
-          'deductions','engine','packing','layout')
+          'deductions','engine','packing','layout','candidates','low_sample_caps','low_sample_bid')
 DETAILS = ('stage','offers','confirmed_clues','stats','final','action','selected_clue',
            'selected_cost','slot','submitted_bid','confirmed_bid','won','net','expense',
-           'shop_seconds','next_preview')
+           'shop_seconds','next_preview','spend_read','balance_read','can_continue','confirm_bid')
 
 
 def subset(obj, keys):
@@ -25,8 +26,10 @@ def subset(obj, keys):
 
 class Collector:
     """Exactly one match per instance. No inference or network traffic here."""
-    def __init__(self, play=False, path=None):
-        self.path = Path(path) if path is not None else LOG
+    def __init__(self, play=False, path=None, *, persist=True):
+        # The panel uses the same event whitelist and sequence numbers while
+        # recording is disabled. Never touch an archive or crop in that mode.
+        self.path = (Path(path) if path is not None else LOG) if persist else None
         self.play = bool(play)
         self.match_id = None
         self.events = 0
@@ -41,14 +44,29 @@ class Collector:
         if event not in ('snapshot','action','settlement') or (event=='settlement')!=(actual is not None):
             raise ValueError('事件类型和结算标记不一致')
         self.match_id = match_id
+        details = subset(extra,DETAILS)
+        if event=='settlement' and isinstance(extra.get('settlement_board'),dict):
+            details['settlement_board'] = board = dict(extra['settlement_board'])
+            if self.path is not None:
+                try:
+                    name = save_crop(self.path.parent,extra.get('_board_png'))
+                except (OSError,MemoryError):
+                    name = None
+                if name:
+                    board['image'] = name
+                else:
+                    board['image_error'] = '棋盘小图未保存'
         row = _record(self.path,match_id,subset(state,STATE),subset(result,RESULT),actual,bid,
                       source='screen',event=event,schema=SCHEMA,version=DATA['version'],
-                      policy='math',play=self.play,seq=self.events,**subset(extra,DETAILS))
+                      policy='math',play=self.play,seq=self.events,**details)
         self.events += 1
         self.settled = event=='settlement'
         return row
 
     def close(self, reason=''):
+        if self.path is None:
+            self.closed = True
+            return '本局未保存'
         if self.closed:
             return '本局已保存'
         self.closed = True
@@ -64,6 +82,7 @@ class Collector:
             return f'已保存原始记录，数据整理失败，可重新运行 python -m auction dataset。{exc}'
         return (f"数学采集 · 本局 {self.events} 条记录 · "
                 f"累计有效 {info['complete']} 局 / {info['samples']} 个回合样本 · "
+                f"完整结算棋盘 {info['boards']} 局 · "
                 f"未结算 {info['incomplete']} 局 · 异常 {info['rejected']} 局")
 
 
@@ -131,6 +150,27 @@ def snapshot(row):
                 final=row.get('final',{}),**subset(row,('stats','confirmed_bid','shop_seconds')))
 
 
+def _gain(before, hit):
+    """Differences observed at confirmation, without attributing them to a specific card."""
+    after = hit['state']
+    groups = {}
+    for key,values in after.get('group_facts',{}).items():
+        new = {k:v for k,v in values.items() if k not in before.get('group_facts',{}).get(key,{})}
+        if new:
+            groups[key] = new
+    reveals = {}
+    for key,fields in after.get('category_reveals',{}).items():
+        delta = set(fields)-set(before.get('category_reveals',{}).get(key,[]))
+        if delta:
+            reveals[key] = sorted(delta)
+    return dict(seq=hit.get('seq'),group_facts=groups,category_reveals=reveals,
+                category_counts={k:v for k,v in after.get('category_counts',{}).items()
+                                 if k not in before.get('category_counts',{})},
+                revealed_ids=sorted(set(after.get('revealed_ids',[]))-set(before.get('revealed_ids',[]))),
+                items=[m for m in after.get('items',[]) if m not in before.get('items',[])],
+                partial=[m for m in after.get('partial',[]) if m not in before.get('partial',[])])
+
+
 def classify(mid, rows):
     report = dict(match_id=mid,events=len(rows),status='rejected',reason='',samples=0)
     def reject(why):
@@ -189,19 +229,40 @@ def classify(mid, rows):
             continue
         seen.add(key)
         later = [x for x in rows[i+1:end] if x['state']['round']==turn]
-        action = next((x for x in later if x.get('event')=='action' and x.get('selected_clue') in opts
-                       and r.get('stage')=='线索购买'),None)
+        attempts = [subset(x,('slot','selected_clue','selected_cost','ts','action'))
+                    for x in later if x.get('event')=='action' and x.get('selected_clue') in opts
+                    and x.get('stage')==r.get('stage') and r.get('stage') in ('线索购买','线索拍卖')]
         hit = next((x for x in later if x.get('stage')==r.get('stage')
                     and set(x.get('confirmed_clues',[])).intersection(opts)),None)
         confirmed = [k for k in hit.get('confirmed_clues',[]) if k in opts] if hit else []
         known = r['state'].get('known',{})
         new_facts = {k:v for k,v in hit['state'].get('known',{}).items() if k not in known} if hit else {}
         decisions.append(dict(common,round=turn,observation=snapshot(r),
-                              label=dict(box_value=amount,attempt=subset(action or {},
-                                         ('slot','selected_clue','selected_cost','ts')) or None,
-                                         confirmed_clues=confirmed or None,new_facts=new_facts)))
+                              label=dict(box_value=amount,attempt=attempts[0] if attempts else None,
+                                         attempts=attempts,
+                                         confirmed_clues=confirmed or None,new_facts=new_facts,
+                                         observed_gain=_gain(r['state'],hit) if hit else None)))
     report.update(status='complete',samples=len(samples),decisions=len(decisions))
     return report,samples,decisions
+
+
+def _board_label(rows, samples, report):
+    """Only certified geometry is eligible. A bad board never rejects the value."""
+    end = next(r for r in rows if r.get('event')=='settlement')
+    board = end.get('settlement_board')
+    report['board_status'] = 'missing' if board is None else 'unavailable'
+    if isinstance(board,dict):
+        if board.get('status')=='partial':
+            report['board_status'] = 'partial'
+        if board.get('issues'):
+            report['board_issues'] = board['issues']
+        report['board_image'] = bool(board.get('image'))
+    value = end['actual']
+    clean = training_board(board,samples[-1]['observation']['state'],value)
+    if clean:
+        report.update(board_status='complete',board_items=len(clean['items']),
+                      board_identified=clean['identified'],board_graded=clean['graded'])
+        return dict(box_value=value,settlement_board=clean)
 
 
 def _write_rows(stream, rows):
@@ -213,9 +274,10 @@ def _export(path, folder):
     failed = []
     status = Counter()
     profiles = defaultdict(Counter)
-    samples = decisions = 0
+    samples = decisions = boards = 0
     with (folder/'samples.jsonl').open('w',encoding='utf8') as observations, \
          (folder/'decisions.jsonl').open('w',encoding='utf8') as choices, \
+         (folder/'boards.jsonl').open('w',encoding='utf8') as layouts, \
          (folder/'quality.jsonl').open('w',encoding='utf8') as audit:
         for mid,rows in _matches(path,failed):
             try:
@@ -224,6 +286,12 @@ def _export(path, folder):
                 report, snapped, cards = dict(match_id=mid,status='rejected',reason='事件字段异常'),[],[]
             _write_rows(observations,snapped)
             _write_rows(choices,cards)
+            if snapped:
+                label = _board_label(rows,snapped,report)
+                if label:
+                    _write_rows(layouts,[dict(subset(report,('match_id','room','agent','version',
+                                                             'play','settled_at')),label=label)])
+                    boards += 1
             _write_rows(audit,[report])
             status[report['status']] += 1
             if snapped:
@@ -233,7 +301,7 @@ def _export(path, folder):
             decisions += len(cards)
             del rows, snapped, cards
     return dict(matches=sum(status.values()),complete=status['complete'],incomplete=status['incomplete'],
-                rejected=status['rejected'],samples=samples,decisions=decisions,
+                rejected=status['rejected'],samples=samples,decisions=decisions,boards=boards,
                 damaged_lines=failed,profiles=[dict(room=r,agent=a,**c) for (r,a),c in profiles.items()])
 
 
@@ -247,7 +315,7 @@ def rebuild(path=LOG):
         summary = _export(path,folder)
         (folder/'summary.json').write_text(
             json.dumps(summary,ensure_ascii=False,allow_nan=False,indent=2)+'\n',encoding='utf8')
-        for name in ('samples.jsonl','decisions.jsonl','quality.jsonl','summary.json'):
+        for name in ('samples.jsonl','decisions.jsonl','boards.jsonl','quality.jsonl','summary.json'):
             (folder/name).replace(target/name)
     return summary
 
@@ -263,3 +331,17 @@ def training_events(path,room,agent):
         labels[row['match_id']] = dict(ts=row['settled_at'],match_id=row['match_id'],
                                        actual=row['label']['box_value'])
     yield from labels.values()
+
+
+def board_training_examples(path, room, agent):
+    """Join one validated receipt to earlier rounds, without rewriting the live archive."""
+    for mid,rows in _matches(Path(path),[]):
+        try:
+            report,samples,_ = classify(mid,rows)
+        except (KeyError,ValueError,TypeError,AttributeError,OverflowError):
+            continue
+        if samples and (report['room'],report['agent'])==(room,agent):
+            label = _board_label(rows,samples,report)
+            if label:
+                for sample in samples:
+                    yield dict(sample,label=label)

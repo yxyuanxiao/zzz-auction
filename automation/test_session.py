@@ -152,6 +152,27 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(stable(self.match, purchase()))
         self.assertIsNone(stable(self.match, final()))
 
+    def test_warning_only_allows_verified_free_continue_once(self):
+        self.warnings.append("有效样本不足")
+        m = self.match
+        f = dict(purchase(), can_continue=True)
+        self.assertIsNone(stable(m, f))  # A button alone cannot skip an unbought clue.
+        for o in f["offers"]:
+            o.update(buy_enabled=False, remaining_purchases=0)
+        f["offers"][1]["obtained"] = True
+        for change in (dict(can_continue=False), dict(own_category_banner=True),
+                       dict(shop_seconds=25), dict(shop_seconds=2), dict(stage="线索拍卖")):
+            self.assertIsNone(stable(m, dict(f, **change)))
+        # Free navigation uses the confirmed receipt, not a money reading.
+        f.update(wallet=None, spent=None)
+        self.assertIsNone(m.observe(f))
+        action = m.observe(f)
+        self.assertEqual((action.name, action.cost), ("继续", 0))
+        m.acknowledge(action)
+        self.assertIsNone(stable(m, f))
+        self.assertIsNone(stable(m, purchase(2)))
+        self.assertEqual(m.reserved, 0)
+
     def test_settlement_is_label_only(self):
         stable(self.match, purchase())
         stable(self.match, final())
@@ -392,7 +413,7 @@ class LauncherTests(unittest.TestCase):
             for record in (False, True):
                 inputs = ["2" if play else "1", "2" if record else "1", "", ""]
                 if play:
-                    inputs.extend(["", ""])
+                    inputs.extend(["", "", "", ""])
                 with self.subTest(play=play, record=record), \
                         patch("builtins.input", side_effect=inputs), patch("builtins.print"), \
                         patch("start_collect.collect") as run, \
@@ -402,6 +423,7 @@ class LauncherTests(unittest.TestCase):
                     args = run.call_args.args[0]
                     self.assertEqual((args.play, args.record), (play, record))
                     self.assertEqual(args.max_bid, 0 if play else None)
+                    self.assertEqual((args.auto_match,args.convert_rewards,args.public_bid_cap),(play,play,0))
 
 
 if __name__ == "__main__":

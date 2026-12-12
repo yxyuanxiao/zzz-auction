@@ -82,6 +82,52 @@ def revealed_ids(module, result):
     return confirmed_effects(module, result)[0]
 
 
+def _read_amount(reader, roi):
+    """Require two agreeing, high-confidence reads of an unclipped digit line."""
+    import cv2
+    import numpy as np
+
+    if not roi.size:
+        return None
+    y, x = np.nonzero(roi.min(axis=2) > 155)
+    if (not len(x) or x.min() == 0 or x.max() == roi.shape[1]-1
+            or y.min() == 0 or y.max() == roi.shape[0]-1 or y.max()-y.min() < 7):
+        return None
+    values = []
+    for scale in (1.5, 2, 3):
+        text, confidence = reader.read(cv2.resize(
+            roi, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC))
+        if confidence < .80:
+            continue
+        text = text.replace("，", ",")
+        if not re.fullmatch(r"0|[1-9][0-9]{0,8}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2}", text):
+            return None
+        values.append((int(text.replace(",", "")), confidence))
+    if (sum(c >= .89 for _,c in values) >= 2
+            and len({v for v,_ in values}) == 1):
+        return values[0][0]
+    return None
+
+
+def _retry_clue_amounts(im, reader, result):
+    """Retry missing amounts only on the current clue screen, never across frames."""
+    import numpy as np
+
+    if result.get("spent") is None:
+        b,g,r = im[152:177,940:1070].astype(np.int16).transpose(2,0,1)
+        coin = np.flatnonzero(((b > r+32) & (b > 145) & (g > 75)).sum(0) > 2)
+        if len(coin) >= 10 and 12 <= coin[-1]-coin[0] <= 25:
+            value = _read_amount(reader, im[151:177,940+coin[-1]+2:1130])
+            # In both supported rooms the cheapest clue costs 1,000 and
+            # all clue prices and increments are multiples of 200.
+            if value == 0 or (value is not None and value >= 1000 and value % 200 == 0):
+                result["spent"] = value
+    if result.get("wallet") is None:
+        value = _read_amount(reader, im[64:90,1040:1136])
+        if value is not None:
+            result["wallet"] = value
+
+
 def load_reader():
     for name, expected in HASHES.items():
         data = (ROOT / name).read_bytes()
@@ -137,13 +183,15 @@ def unobscured(module, image, rows, marks):
 
 
 class ScreenReader:
-    """Return a compact, JSON-serializable snapshot. No screenshots are retained."""
+    """Structured observations plus an optional, transient receipt crop."""
 
     def __init__(self):
         self.module, self.reader = load_reader()
         data = json.loads((ROOT / "auction-data-3.4.json").read_bytes())
         self.prices = {row["id"]: row["price"] for row in data["items"]}
         self.receipts = 0
+        self.collect_boards = False
+        self.auto_match = self.public_bid = False
 
     def reset_match(self):
         """Drop match observations while keeping the OCR session and templates."""
@@ -160,6 +208,19 @@ class ScreenReader:
         # keys include recognized text or raw icon pixels from the last game.
         vision.evidence.clue.cache_clear()
         vision.gold_art.red_icon_category.cache_clear()
+
+    def close(self):
+        """Release the pinned reader after the last game of a live session."""
+        if self.reader is not None:
+            self.reset_match()
+            # These additional template caches are useful *between* games.
+            # Their keys include the GoldArt instance and retain its full atlas
+            # across repeated starts in the same panel process.
+            art = self.reader.gold_art
+            art.sprite_points.cache_clear()
+            art.variants.cache_clear()
+            art.sprite_silhouette.cache_clear()
+            self.reader = None
 
     def read(self, image):
         import numpy as np
@@ -197,6 +258,8 @@ class ScreenReader:
                 r["available"]["叶瞬光"] = (230+x+47, 254+y+36)
         if stage == "线索购买" and r.get("own_category_banner"):
             r["roles"][0] = "叶瞬光"
+        if stage in ("线索购买", "公共线索", "线索拍卖"):
+            _retry_clue_amounts(im, self.reader.reader, r)
         if stage == "最终拍卖" and r.get("wallet") is None:
             # The drawer can leave the final-auction title visible. Never
             # replace the saved pre-bid board with a partially occluded one.
@@ -207,6 +270,26 @@ class ScreenReader:
             else:
                 return {}
         if stage == "最终拍卖":
+            # The own-only reader can skip the left avatar when the warehouse
+            # header is obscured. Verify the red 1P row on the final scoreboard.
+            if not (r.get("roles") or [""])[0]:
+                evidence = self.reader.evidence
+                own = evidence.players(im, seats=1)[0]
+                if not own:
+                    import numpy as np
+                    for y in (235,306,378,449):
+                        b,g,red = cv2.split(im[y-12:y+12,1156:1183])
+                        if np.count_nonzero((red>175)&(g<55)&(b<55))<=25:
+                            continue
+                        patch = cv2.cvtColor(im[y-25:y+23,856:974],cv2.COLOR_BGR2GRAY)
+                        scores = sorted(((float(cv2.matchTemplate(patch,t,cv2.TM_CCOEFF_NORMED).max()),
+                                          tag[10:]) for tag,t in evidence.extra.items()
+                                         if tag.startswith("finalface_")),reverse=True)
+                        if len(scores)>1 and scores[0][0]>.86 and scores[0][0]-scores[1][0]>.055:
+                            own = scores[0][1]
+                        break
+                if own:
+                    r["roles"] = [own]
             # Only the actual confirm button can submit a bid. Never click a blind
             # minimum-price button whose effect might race a concurrent bidder.
             label, confidence = self.reader.reader.read(im[682:726, 1000:1198])
@@ -239,6 +322,9 @@ class ScreenReader:
                 label, confidence = self.reader.reader.read(im[top+105:top+132, 1072:1189])
                 offer["bid_enabled"] = label == "竞价" and confidence >= .90
             r["shop_seconds"] = self.reader.evidence.clock_seconds(im)
+            if self.public_bid:
+                from .public_bids import verify_quotes
+                verify_quotes(im, self.reader, r.get("offers", []))
         marks = r.get("marks") or ()
         if stage in ("线索购买", "公共线索", "线索拍卖", "最终拍卖"):
             r["unobscured"] = unobscured(self.module, im, r.get("rows"), marks)
@@ -259,10 +345,33 @@ class ScreenReader:
                 m["price"] = self.prices[m["id"]]
             if m.get("confirmed_dashed"):
                 m["confirmed_dashed"] = self.module.exposed_tile(im, m)
-        keys = ("stage", "turn", "marks", "offers", "stats", "roles", "spent", "wallet",
+        keys = ("stage", "turn", "marks", "offers", "stats", "roles", "spent", "wallet", "fee",
                 "final", "total", "own_won", "net", "own_expense", "final_ready",
                 "selected", "available", "confirm", "confirm_bid", "shop_seconds",
                 "can_continue", "own_category_banner", "unobscured", "skill_categories",
                 "revealed_ids", "category_reveals")
-        return json.loads(json.dumps({k: r[k] for k in keys if k in r},
-                                     default=lambda value: value.item()))
+        frame = json.loads(json.dumps({k: r[k] for k in keys if k in r},
+                                      default=lambda value: value.item()))
+        if self.auto_match:
+            from .navigation import navigation
+            frame.update(navigation(im,self.reader,stage))
+        if self.collect_boards and stage == "结算" and frame.get("final_ready") and frame.get("total"):
+            # Never pass screen pixels to the predictor. Save only this small
+            # region of a recognized invoice, independently of OCR success.
+            from .settlement_board import BOARD_BOX, read_settlement_board
+            left, top, right, bottom = BOARD_BOX
+            crop = im[top:bottom, left:right]
+            try:
+                ok, data = cv2.imencode(".png", crop, [cv2.IMWRITE_PNG_COMPRESSION, 3])
+                if ok:
+                    frame["_board_png"] = data.tobytes()
+                del data
+            except (cv2.error, MemoryError):
+                pass
+            try:
+                frame["settlement_board"] = read_settlement_board(
+                    crop, frame["total"], sprites=self.reader.gold_art.refs)
+            except (cv2.error, MemoryError, ValueError, IndexError, KeyError, TypeError):
+                # A failed layout read must not invalidate a verified amount.
+                frame["settlement_board"] = {"status": "unavailable", "issues": ["结算棋盘读取失败"]}
+        return frame

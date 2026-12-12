@@ -4,6 +4,9 @@ import json
 import re
 from uuid import uuid4
 
+from auction.boards import CATALOG, consensus
+from auction.bidding import DEFAULT_LOW_SAMPLE_BID, final_policy, next_quote, selected_quantile
+from .clue_costs import ClueCosts
 from .skill import CATEGORIES, SkillEvidence, partial_cells
 
 AGENT = "叶瞬光"
@@ -101,7 +104,11 @@ def board(marks):
         if used & cells:
             raise ValueError("屏幕中识别出重叠藏品")
         used.update(cells)
-        result.append({k: mark[k] for k in ("x", "y", "w", "h", "q", "cat", "price") if mark.get(k)})
+        item = {k: mark[k] for k in ("x", "y", "w", "h", "q", "cat", "price") if mark.get(k)}
+        ref = CATALOG.get(mark.get("id"))
+        if ref and all(item.get(k,ref[k])==ref[k] for k in ("w","h","q","cat","price")):
+            item["id"] = ref["id"]
+        result.append(item)
     return result, max(used, default=0)
 
 
@@ -116,8 +123,8 @@ def metadata(frame):
                   (stage == "线索拍卖" and o.get("won") and own))
         if bought and o.get("id"):
             confirmed.append(o["id"])
-        item = {k: o[k] for k in ("slot", "id", "cost", "bid", "remaining_purchases",
-                                  "buy_enabled", "bid_enabled", "locked", "closing") if k in o}
+        item = {k: o[k] for k in ("slot", "id", "cost", "bid", "remaining_purchases", "purchase_limit",
+                                  "buy_enabled", "bid_enabled", "locked", "closing", "quote_verified") if k in o}
         offers.append(dict(item, confirmed=bool(bought), leading=own))
     stats = [{k: s[k] for k in ("scope", "kind", "value", "upper") if k in s}
              for s in frame.get("stats", [])]
@@ -127,6 +134,8 @@ def metadata(frame):
     own_bid = next((v for seat, v in zip(f.get("seats", []), f.get("bids", []))
                     if seat == 1 and v and v > 0), None)
     return dict(stage=stage, offers=offers, confirmed_clues=confirmed, stats=stats,
+                spend_read=type(frame.get("spent")) is int, balance_read=type(frame.get("wallet")) is int,
+                can_continue=bool(frame.get("can_continue")), confirm_bid=bool(frame.get("confirm_bid")),
                 final=final, confirmed_bid=own_bid, shop_seconds=frame.get("shop_seconds"))
 
 
@@ -141,25 +150,39 @@ class Action:
 
     @property
     def automatable(self):
-        # Public bid buttons submit a *dynamic* next price with no preview.
-        return self.name in ("购买", "继续", "确认出价", "选择角色", "确定角色", "上调一档")
+        return self.name in ("购买", "继续", "确认出价", "选择角色", "确定角色", "上调一档",
+                             "选择场次", "打开角色选择", "开始匹配", "准备", "线索竞价",
+                             "结算下一步", "全部转币", "确认转币", "领取硬币", "返回大厅")
 
     @property
     def key(self):
+        if self.name == "线索竞价":
+            return self.name, self.slot, self.cost
         return (self.name, self.cost) if self.name == "上调一档" else self.name
 
 
 class Match:
     """Accept only repeated observations. The caller explicitly acknowledges clicks."""
 
-    def __init__(self, predict, record, room="新贵场", max_bid=0, clue_budget=12000):
+    def __init__(self, predict, record, room="新贵场", max_bid=0, clue_budget=12000,
+                 *, auto_match=False, public_bid_cap=0, low_sample_bid=DEFAULT_LOW_SAMPLE_BID):
         self.predict, self.writer = predict, record
+        self.room_name, self.auto_match = room, auto_match
         self.room, self.cost, self.step = ROOMS[room]
         self.max_bid, self.clue_budget = max_bid, clue_budget
+        self.low_sample_bid = low_sample_bid
+        self.public = None
+        if public_bid_cap:
+            from .public_bids import PublicBids
+            self.public = PublicBids(public_bid_cap, self.room)
+        self.actual = self.won = None
         self.match_id = "screen-" + uuid4().hex
         self.done = self.settled = self.started = self.role_ok = self.room_ok = False
         self.last_key = self.state = self.result = self.saved = None
-        self.turn = self.spent = self.reserved = 0
+        self.last_board = None
+        self.turn = self.spent = 0
+        self.costs = ClueCosts(self.room, self.cost)
+        self.decision_note = ""
         self.known = {}
         self.group_facts = {}
         self.revealed_ids = set()
@@ -169,9 +192,13 @@ class Match:
         self.skill = SkillEvidence()
         self.rejected_cats = frozenset()
         self.actions = set()
+        # Lobby actions stay in actions for the foreground safety check.
+        # A queue attempt, unlike a played game, can end before round one.
+        self.queue_phase = "idle"
+        self.match_requests = 0
         self.logged = set()
         self.stage = None
-        self.status = "等待叶瞬光和场次读数"
+        self.status = "等待拍卖大厅" if auto_match else "等待识别 1P 角色和场次"
 
     def record(self, *args, **kwargs):
         try:
@@ -183,13 +210,25 @@ class Match:
             # board frame that could be skipped while play continues.
             raise RuntimeError("本地记录校验失败，已停止") from exc
 
+    @property
+    def reserved(self):
+        return len(self.costs.attempted)*self.cost
+
     def acknowledge(self, action):
         self.actions.add((self.turn, action.key))
+        if action.name == "开始匹配":
+            self.queue_phase = "requested"
+            self.match_requests += 1
+        elif action.name == "准备":
+            self.queue_phase = "prepared"
         if self.state is None or self.result is None:
-            return  # The character selection dialog has no auction state yet.
+            return  # Lobby attempts have no auction state or training sample.
         attempt = dict(event="action", stage=self.stage, action=action.name, source="screen")
         if action.name == "购买":
-            self.reserved = max(self.reserved, self.spent) + action.cost
+            self.costs.attempted.add(self.turn)
+            attempt.update(selected_clue=action.clue, selected_cost=action.cost, slot=action.slot)
+        elif action.name == "线索竞价":
+            self.public.acknowledge(self.turn,action.slot,action.clue,action.cost)
             attempt.update(selected_clue=action.clue, selected_cost=action.cost, slot=action.slot)
         elif action.name == "确认出价":
             attempt.update(submitted_bid=action.cost)
@@ -204,52 +243,161 @@ class Match:
     def fingerprint(frame):
         # Timer is allowed to advance. A changed price, wallet, slot, board,
         # settlement number or button state invalidates the candidate action.
-        return {k: v for k, v in frame.items() if k not in ("shop_seconds", "final")} | {
+        # Verify the two receipt grids separately. Animation in the warehouse
+        # must not prevent pairing an otherwise stable, confirmed amount.
+        ignored = ("shop_seconds", "final", "settlement_board", "_board_png")
+        key = {k: v for k, v in frame.items() if k not in ignored} | {
             "final": {k: v for k, v in frame.get("final", {}).items() if k != "seconds"}}
+        # Opponent portraits animate independently of our own seat.
+        if key.get("roles"):
+            key["roles"] = key["roles"][:1]
+        return key
+
+    def _room_signal(self, frame):
+        stage, turn = frame["stage"], frame.get("turn")
+        if stage == "最终拍卖":
+            step = frame.get("final", {}).get("step")
+            return ("终拍步长", step, self.step) if step else None
+        if stage == "线索购买":
+            prices = [o["cost"] for o in frame.get("offers", []) if o.get("cost")]
+            if len(prices) >= 2 and len(set(prices)) == 1:
+                return "个人线索价格", prices[0], self.cost
+        # The round 2–4 early-auction fee is the entry fee times remaining rounds.
+        if stage in ROUND_STAGES and turn in (2,3,4):
+            fee = frame.get("fee")
+            if fee in (50_000*(5-turn),100_000*(5-turn)):
+                return "抢拍费用", fee, self.room*(5-turn)
+
+    def _verify_identity(self, key):
+        """Check each signal twice, independently from changing bids and animations."""
+        previous = self.last_key or {}
+        role = (key.get("roles") or [""])[0]
+        signal = self._room_signal(key)
+        same_phase = (previous.get("stage")==key["stage"] and previous.get("turn")==key.get("turn"))
+        if same_phase:
+            if role and role==(previous.get("roles") or [""])[0]:
+                if role!=AGENT:
+                    self.stop(f"1P 为{role}，与指定角色不符")
+                    return
+                self.role_ok = True
+            if signal and signal==self._room_signal(previous):
+                field, observed, expected = signal
+                if observed!=expected:
+                    self.stop(f"{field}与所选场次不符")
+                    return
+                self.room_ok = True
+        if self.started:
+            return
+        person = "1P 叶瞬光已确认" if self.role_ok else ("1P 角色复核中" if role else "未读到 1P 头像")
+        venue = self.room_name+"已确认" if self.room_ok else ("场次复核中" if signal else "未读到场次依据")
+        waits = []
+        if not self.room_ok and not signal:
+            waits.append("等待个人线索价格、抢拍费用或终拍步长")
+        if key["stage"] in ROUND_STAGES and not key.get("turn"):
+            waits.append("未读到回合数")
+        elif self.room_ok and self.role_ok and key!=previous:
+            waits.append("等待盘面及报价稳定")
+        self.status = " · ".join([person,venue,*waits])
+
+    def _lobby(self, frame):
+        """Authorize a single match and ready click per verified queue cycle."""
+        stage = frame["stage"]
+        if self.started:
+            self.stop("已返回选场，结束此局")
+            return
+        self.role_ok = self.room_ok = False  # Re-read the actual player's seat in each game.
+        def button(name, point, cost=0):
+            if point and (0,name) not in self.actions:
+                return Action(name, *point, cost=cost)
+        if stage=="角色选择":
+            if frame.get("selected")==AGENT:
+                self.status = "已选叶瞬光，等待确认按钮"
+                if frame.get("confirm"):
+                    return button("确定角色",(876,586))
+            else:
+                self.status = "等待叶瞬光头像，请将角色滚动到可见位置"
+                return button("选择角色",frame.get("available",{}).get(AGENT))
+            return
+        if not self.auto_match:
+            self.status = "请手动匹配、准备，入局后自动核验"
+            return
+        venue, selected = frame.get("selected_room"), frame.get("selected")
+        if stage == "匹配中":
+            # A partially legible ready modal can mask the lobby. Only an
+            # actual queue control proves that a new search is in progress.
+            if frame.get("queue_active"):
+                self.queue_phase = "queued"
+            self.status = "等待匹配结果" if self.queue_phase != "prepared" else "已尝试准备，等待进入对局"
+            return
+        if stage=="匹配成功":
+            if (venue and venue!=self.room_name) or (selected and selected!=AGENT):
+                self.stop("准备界面的场次或角色不符，已停止")
+                return
+            if self.queue_phase == "prepared":
+                self.status = "已尝试准备，等待进入对局或返回选场"
+                return
+            self.queue_phase = "invited"
+            if venue==self.room_name and selected==AGENT:
+                self.status = "匹配成功，等待核验准备按钮"
+                if frame.get("ready_button"):
+                    return Action("准备", *frame["ready_button"])
+                return
+            self.status = "等待确认准备弹窗的 1P 头像和场次"
+            return
+        if self.queue_phase == "requested":
+            # The original button may remain visible until the server replies.
+            self.status = "已尝试匹配，等待匹配结果"
+            return
+        if self.queue_phase != "idle":
+            # A refusal can return us to the venue picker before anyone
+            # enters the auction. Keep the original target and the same game.
+            if (stage != "选场" or venue != self.room_name or selected != AGENT
+                    or not frame.get("room_buttons", {}).get(self.room_name)
+                    or not frame.get("match_button")):
+                self.status = "等待重新核实选场、叶瞬光、入场费和匹配按钮"
+                return
+            self.status = f"匹配未开局，已返回{venue}，重新匹配"
+            # Do not rearm the ready button on a preview: the pre-click
+            # recheck can still fail or show the previous invitation.
+            return Action("开始匹配", *frame["match_button"], cost=self.room)
+        if venue!=self.room_name or self.room_name not in frame.get("room_buttons",{}):
+            self.status = f"等待核实{self.room_name}已解锁及入场费"
+            return button("选择场次",frame.get("room_buttons",{}).get(self.room_name))
+        if selected!=AGENT:
+            self.status = f"{venue}已确认，等待核实大厅角色叶瞬光"
+            return button("打开角色选择",frame.get("role_button"))
+        self.status = f"叶瞬光 · {venue} · 等待可用的匹配按钮"
+        return button("开始匹配",frame.get("match_button"),self.room)
 
     def observe(self, frame):
+        self.decision_note = ""
         if self.done:
             return
         stage = frame.get("stage")
         key = self.fingerprint(frame)
+        if stage in ROUND_STAGES | {"最终拍卖","线索记录","表格","查看盘面"}:
+            self._verify_identity(key)
+            if self.done:
+                return
         if key != self.last_key:
             self.last_key = key
+            self.last_board = frame.get("settlement_board") if stage=="结算" else None
             return
         if stage == "结算":
             if frame.get("final_ready"):
                 self.settle(frame)
             return
-        if stage in ("角色选择", "选场"):
-            if self.started:
-                self.stop("已返回选场，结束此局")
-            elif stage == "角色选择":
-                if frame.get("selected") == AGENT:
-                    if frame.get("confirm") and (0, "确定角色") not in self.actions:
-                        return Action("确定角色", 876, 586)
-                elif AGENT in frame.get("available", {}) and (0, "选择角色") not in self.actions:
-                    return Action("选择角色", *frame["available"][AGENT])
-            return
+        if stage in ("角色选择", "选场", "匹配中", "匹配成功"):
+            return self._lobby(frame)
         if stage not in ROUND_STAGES | {"最终拍卖", "线索记录", "表格"}:
             return
-        role = (frame.get("roles") or [""])[0]
-        if role and role != AGENT:
-            self.stop(f"1P 为{role}，与指定角色不符")
-            return
-        self.role_ok |= role == AGENT
-        if stage == "线索购买":
-            prices = [o["cost"] for o in frame.get("offers", []) if o.get("cost")]
-            if len(prices) >= 2 and len(set(prices)) == 1:
-                if prices[0] != self.cost:
-                    self.stop("个人线索价格与所选场次不符")
-                    return
-                self.room_ok = True
-        if stage == "最终拍卖":
-            step = frame.get("final", {}).get("step")
-            if step and step != self.step:
-                self.stop("终拍步长与所选场次不符")
-                return
-            self.room_ok |= step == self.step
         if not (self.role_ok and self.room_ok):
+            return
+        if stage in ROUND_STAGES and frame.get("turn") not in (1,2,3,4):
+            self.status = "1P 叶瞬光和场次已确认 · 等待回合数"
+            return
+        if not self.turn and stage in ("线索记录","表格"):
+            self.status = "请收起记录或表格，等待读取回合数"
             return
         self.started = True
         stats = []
@@ -292,10 +440,15 @@ class Match:
             return
         self.turn = turn
         spent = None if stage in ("线索记录", "表格") else frame.get("spent")
-        if spent is not None and spent < self.spent:
+        if spent is not None and (type(spent) is not int or spent < 0):
+            self.status = "累计投入读数无效，等待复核"
+            return
+        if spent is not None and self.costs.screen_total is not None and spent < self.costs.screen_total:
             self.stop("累计投入回退，停止以免混入下一局")
             return
-        self.spent = spent if spent is not None else self.spent
+        if stage in ROUND_STAGES or stage == "最终拍卖":
+            self.costs.observe(frame, turn)
+            self.spent = self.costs.total
         try:
             action = self.decide(frame)
         except MemoryError:
@@ -311,8 +464,14 @@ class Match:
         if action and (turn, action.key) not in self.actions:
             return action
 
+    def _note(self, reason):
+        self.decision_note = reason
+        self.status += " · " + reason
+
     def decide(self, frame):
         stage = frame["stage"]
+        if self.public is not None:
+            self.public.observe(frame,self.turn)
         # Only the double-checked receipts, never the list of cards on sale.
         self.revealed_ids.update(frame.get("revealed_ids", ()))
         for category,fields in frame.get("category_reveals",{}).items():
@@ -377,11 +536,20 @@ class Match:
                               f"{cats} 全品类证据冲突，已解除完整性约束，暂停自动付款"], bid_cap=0)
             self.state, self.result = state, result
             self.rejected_cats = frozenset(self.skill.rejected)
+        # A table view can reuse the same cached estimate as the auction.
+        # Re-apply the stage gate on every observation without resampling.
+        is_final = stage == "最终拍卖" and self.turn == 5
+        self.result = final_policy(self.result, self.low_sample_bid if is_final else "pause")
+        quantile = selected_quantile(self.result) if is_final else None
         self.stage = stage
         self.status = (f"{stage} · 第 {self.turn} 轮 · 估价 {self.result['median']:,.0f} "
                        f"· 出价上限 {self.result['bid_cap']:,.0f}")
         if self.result.get("warnings"):
             self.status += " · " + " / ".join(self.result["warnings"])
+        if quantile:
+            self.status += f" · 低样本终拍采用 {quantile}"
+        if self.public and self.public.warning:
+            self.status += " · " + self.public.warning
         if state["complete_cats"]:
             self.status += " · 整类已核实 " + "、".join(state["complete_cats"])
         extra = metadata(frame)
@@ -394,23 +562,72 @@ class Match:
             self.record(self.match_id, state, self.result, source="screen", event="snapshot", **extra)
         if self.items or self.known or groups:
             self.saved = (state, self.result, stage)
-        if self.result.get("warnings"):
-            return
-        if frame.get("spent") is None or not frame.get("wallet"):
-            return
-        if stage == "最终拍卖" and self.saved and self.saved[2] == stage:
-            return self.final_bid(frame)
-        if stage not in ("线索购买", "线索拍卖") or (frame.get("shop_seconds") or 0) < 3:
-            return
         personal = stage == "线索购买"
+        if stage in ("线索购买", "线索拍卖") and (frame.get("shop_seconds") or 0) < 3:
+            return self._note("倒计时未核实或不足 3 秒")
         if personal and self.turn == 1 and (frame.get("own_category_banner")
                                             or frame["shop_seconds"] > 24):
             return  # Allow skill animation and the covered upper-left cell to settle.
-        if personal and frame.get("can_continue") and any(
-                o.get("obtained") or o.get("remaining_purchases") == 0
-                for o in frame.get("offers", [])):
-            return Action("继续", 1096, 704)
-        budget = min(self.clue_budget - max(self.spent, self.reserved), frame["wallet"])
+        # A confirmed purchase leaves only a free navigation button. A model
+        # warning never authorizes skipping an available purchase or paying.
+        if personal:
+            cards = frame.get("offers", [])
+            exhausted = len(cards) == 3 and all(
+                o.get("remaining_purchases") == 0 and not o.get("buy_enabled") for o in cards)
+            if exhausted and frame.get("can_continue"):
+                return Action("继续", 1096, 704)
+            if exhausted or self.turn in self.costs.purchased:
+                return self._note("个人线索已购，等待核实继续按钮")
+        if self.result.get("warnings") and not quantile:
+            return
+        if stage not in ("线索购买", "线索拍卖", "最终拍卖"):
+            return
+        if type(frame.get("wallet")) is not int or frame["wallet"] <= 0:
+            return self._note("余额未核实或不足，暂停付款")
+        total = frame.get("spent")
+        if stage == "最终拍卖" and self.saved and self.saved[2] == stage:
+            if total is None or total < self.costs.receipts:
+                return self._note("终拍等待核实累计投入")
+            return self.final_bid(frame)
+        if stage not in ("线索购买", "线索拍卖"):
+            return
+        if not personal and self.public is not None:
+            if total is None:
+                if self.costs.screen_total is None or not self.costs.receipts:
+                    return self._note("累计投入未读到，等待核实线索回执")
+                self._note("累计投入未读到，按已核实回执、单张上限和当前余额核验")
+            choice = self.public.choose(frame,self.result,self.turn, receipts=self.costs.receipts)
+            if self.public.note:
+                self._note(self.public.note)
+            if choice:
+                slot, clue, price = choice
+                return Action("线索竞价",1128,(319,464,611)[slot-1],price,slot,clue)
+            if not self.public.warning and not self.public.note:
+                if any(o.get("who")==1 for o in frame.get("offers",[])):
+                    self._note("本轮已领先或拍得，停止加价")
+                elif not any(o.get("quote_verified") for o in frame.get("offers",[])):
+                    self._note("等待核实可竞价线索及下一口价格")
+                elif not any(i.get("score",0)>0 and not i.get("redundant")
+                             for i in self.result.get("ranking",[])):
+                    self._note("公共线索没有正分非重复选项")
+                else:
+                    self._note(f"暂无符合收益和单张上限 {self.public.cap:,} 的竞价")
+            return
+        if personal:
+            if self.turn in self.costs.attempted:
+                return self._note("本轮已尝试购买，等待确认")
+            used = self.costs.personal_used(self.turn, total)
+            if used is None:
+                return self._note("累计投入未读到，个人购买额度无法核实")
+            if total is None:
+                self._note("累计投入未读到，按此前每轮均已购买核算个人预算")
+            if self.clue_budget-used < self.cost:
+                return self._note(f"个人线索预算余 {max(0,self.clue_budget-used):,}，不足 {self.cost:,}")
+            if frame["wallet"] < self.cost:
+                return self._note("当前余额不足以购买个人线索")
+            budget = min(self.clue_budget-used, frame["wallet"])
+        else:
+            budget = frame["wallet"]  # manual public suggestion only
         ranking = {row["id"]: row for row in self.result["ranking"]}
         choices = []
         for o in offers:
@@ -430,25 +647,40 @@ class Match:
         if choices:
             _, slot, price, clue = max(choices)
             if personal and not any(o["slot"] == slot and o.get("buy_enabled")
-                                    and o.get("remaining_purchases") == 1 for o in offers):
-                return
+                                    and o.get("remaining_purchases") == 1
+                                    and o.get("purchase_limit", 1) == 1 for o in offers):
+                return self._note("等待核实购买按钮和剩余次数")
             return Action("购买" if personal else "竞价建议（手动）", 1128,
                           (319, 464, 611)[slot-1], price, slot, clue)
+        if personal:
+            self._note("没有可购买的正分非重复个人线索")
 
     def final_bid(self, frame):
         f = frame.get("final", {})
         top, price = f.get("highest"), f.get("preview")
-        cap = min(self.max_bid, frame["wallet"], self.result["bid_cap"])
-        if (not self.saved or top is None or not price or f.get("step") != self.step
-                or (f.get("left") or 0) <= 0 or (f.get("seconds") or 0) < 3
-                or f.get("leading") is not False or (5, "确认出价") in self.actions):
+        cap = min(self.max_bid, self.result["bid_cap"])
+        if not self.max_bid:
             return
-        if price <= top and top + self.step <= cap and f.get("raise_enabled"):
+        if (5, "确认出价") in self.actions:
+            return self._note("本局已尝试提交终拍，不重复出价")
+        if f.get("leading") is True:
+            return self._note("当前已领先，不再加价")
+        next_price = next_quote(self.room, f)
+        if next_price is not None:
+            if next_price > cap:
+                return self._note(f"下一档 {next_price:,} 超出可用上限 {cap:,}，不跟价")
+            if next_price > frame["wallet"]:
+                return self._note("余额不足以支付下一档，不跟价")
+        if (not self.saved or next_price is None or not price
+                or (f.get("left") or 0) <= 0 or (f.get("seconds") or 0) < 3
+                or f.get("leading") is not False):
+            return self._note("等待核实终拍报价、剩余次数和倒计时")
+        if price <= top and f.get("raise_enabled"):
             if (top-price) % self.step == 0 and len(self.actions) < 24:
                 return Action("上调一档", 990, 566, price + self.step)
-        if (frame.get("confirm_bid") and top < price <= cap
-                and (price == top + self.step or (not top and price == 600000 and self.room == 100000))):
+        if frame.get("confirm_bid") and price == next_price:
             return Action("确认出价", 1096, 704, price)
+        return self._note("等候下一档预览价和出价按钮通过复核")
 
     def settle(self, frame):
         actual = frame.get("total")
@@ -457,11 +689,21 @@ class Match:
         if self.saved:
             # Expense includes fees. It must never be used as the winning bid.
             state, result, stage = self.saved
+            extra, note = {}, ""
+            if "settlement_board" in frame or self.last_board is not None:
+                layout = consensus(self.last_board, frame.get("settlement_board"), state, actual)
+                extra = dict(settlement_board=layout, _board_png=frame.get("_board_png"))
+                if layout["status"]=="complete":
+                    note = (f" · 结算棋盘 {len(layout['items'])} 件 {layout['occupied_cells']} 格"
+                            f" · 识别出 {layout['identified']} 件物品名称")
+                else:
+                    note = f" · 结算棋盘未核实，保留箱值（{layout['issues'][0]}）"
             self.record(self.match_id, state, result, actual=actual, bid=None,
                         source="screen", event="settlement", stage=stage,
                         won=frame.get("own_won"), net=frame.get("net"),
-                        expense=frame.get("own_expense"))
+                        expense=frame.get("own_expense"), **extra)
             self.settled = True
-            self.stop(f"结算箱值 {actual:,} · 已配对拍前估价")
+            self.actual, self.won = actual, frame.get("own_won")
+            self.stop(f"结算箱值 {actual:,} · 已配对拍前估价" + note)
         else:
             self.stop(f"结算箱值 {actual:,} · 缺拍前快照，未生成配对数据")

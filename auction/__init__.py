@@ -4,6 +4,7 @@ import json
 import os
 
 from .metadata import AGENTS, DATA, LOG, ROOMS
+from .bidding import SAMPLE_WARNING, ceiling
 
 # Tiny matrix operations here do not need a BLAS workspace per logical CPU.
 # Set this before either NumPy or SciPy starts, only in this process.
@@ -27,6 +28,7 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
     prepare(e)
     e.deductions.extend(describe(e,whole=True))
     warnings = []
+    low_sample_final = False
     exact = e.floor==e.ceiling or len(e.targets)==1
     if exact:
         value = next(iter(e.targets.values()),e.floor)
@@ -35,15 +37,15 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
     else:
         board,y,eff = sample(e,room,np.random.default_rng(seed),samples)
         if eff<40:
-            # Retry with additional independent particles before abstaining.
-            board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3)
+            # Guide the retry by count evidence without changing the payment threshold.
+            board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3,guide=True)
         mode = '均价反推' if e.targets or '全箱' in e.domains else '约束采样'
-        if eff<40 or np.ptp(y)==0:
-            warnings.append('有效样本不足，请核对线索，区间可能偏窄')
+        varied = np.ptp(y) > 0
+        if eff < 40 or not varied:
+            warnings.append(SAMPLE_WARNING)
+            low_sample_final = state['round'] == 5 and eff < 40 and varied
     low, safe, median, high = map(round,np.quantile(y,[.10,.25,.50,.90]))
-    start, step = ROOMS[room]
-    cap = safe-room-spent
-    cap = 0 if cap<start or warnings else start+((cap-start)//step)*step
+    cap = 0 if warnings else ceiling(safe, room, spent)
     if e.packing and 'feasible' in e.packing:
         stats = e.packing
         e.deductions.append(f"整盘形状组合，已摆出 {stats['feasible']} 组，排除 {stats['rejected']} 组，"
@@ -51,12 +53,19 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
         if not stats['feasible']:
             warnings.append('采样未找到可验证的整盘组合，请复核位置及线索')
             cap = 0
-    result = dict(engine='math-v3.1',deductions=e.deductions,packing=e.packing,layout=e.layout,
+    result = dict(engine='math-v3.2',deductions=e.deductions,packing=e.packing,layout=e.layout,
                   mean=round(float(y.mean())),median=median,low=low,high=high,
                   bid_cap=cap,mode=mode,ai=None,warnings=warnings,
                   effective_samples=None if eff is None else round(eff),
                   candidates=sorted((e.targets or e.domains.get('全箱',{})).values()),
                   ranking=rank(state,e,board,y,room))
+    if low_sample_final and warnings == [SAMPLE_WARNING]:
+        # The quote policy belongs to the live match. A standalone prediction
+        # still pauses by default, and a collapsed sample never offers a quote.
+        result["low_sample_caps"] = {
+            name: ceiling(value, room, spent)
+            for name, value in (("p10", low), ("p25", safe), ("p50", median))
+        }
     if use_ai and not exact:
         from .neural import estimate
         result['ai'] = estimate(state,result)
@@ -68,6 +77,7 @@ def record(match_id, state, result, actual=None, bid=None, **extra):
 
 
 def _record(path, match_id, state, result, actual=None, bid=None, **extra):
+    """Build a validated event. An explicit None path keeps it in memory only."""
     from .evidence import number
     if not match_id:
         raise ValueError('局号不能为空')
@@ -78,6 +88,8 @@ def _record(path, match_id, state, result, actual=None, bid=None, **extra):
     row = dict(extra,match_id=match_id,ts=datetime.now().astimezone().isoformat(),
                state=state,result=result,actual=actual,bid=bid)
     row.setdefault('source','screen')
+    if path is None:
+        return row
     path.parent.mkdir(parents=True,exist_ok=True)
     line = json.dumps(row,ensure_ascii=False,allow_nan=False).encode('utf8')+b'\n'
     with path.open('ab+') as f:

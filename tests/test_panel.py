@@ -87,6 +87,27 @@ class PanelTests(unittest.TestCase):
         self.assertIn(panel.title(8002), view.log_ranks.get(0))
         self.assertIn(panel.title(8002), view.pick["text"])
 
+    def test_receipt_image_only_for_settlement(self):
+        from auction.boards import save_crop
+        from tests.test_boards import png
+        self.append("a",0,5,1700000)
+        self.append("a",1,5,1700000,actual=1800000)
+        saved = self.log.read_bytes().splitlines()
+        end = json.loads(saved[-1])
+        end["settlement_board"] = dict(status="partial",image=save_crop(self.log.parent,png()))
+        self.log.write_bytes(saved[0]+b"\n"+json.dumps(end).encode()+b"\n")
+        view = self.viewer()
+        self.assertEqual(str(view.board_image["state"]),"normal")
+        with patch.object(tk.Toplevel,"deiconify"), patch.object(tk.Toplevel,"transient",
+                autospec=True,side_effect=lambda popup,parent: popup.withdraw()):
+            view.show_receipt()
+            popup, = [w for w in self.root.winfo_children() if isinstance(w,tk.Toplevel)]
+            self.assertEqual((popup.image.width(),popup.image.height()),(416,348))
+            popup.destroy()
+        view.review.current(1)
+        view.select_view()
+        self.assertEqual(str(view.board_image["state"]),"disabled")
+
     def test_incoming_snapshot_preserves_manual_input(self):
         view = self.viewer()
         view.show(0)

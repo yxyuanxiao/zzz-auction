@@ -1,0 +1,253 @@
+"""Exercise the unified window offscreen, with a fake runner and a private log."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLabel
+
+from assistant_ui import Assistant
+from panel_settings import Settings, load_settings, save_settings
+
+
+class LauncherTests(unittest.TestCase):
+    def test_entrypoint_owns_event_loop_and_releases_lock(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual((root/"启动估价面板.cmd").read_bytes(), (root/"数学打局与采集.cmd").read_bytes())
+        executable = Path(sys.executable).with_name("pythonw.exe")
+        code = """
+import runpy, sys
+from pathlib import Path
+from PySide6.QtCore import QTimer
+import assistant_ui as ui
+folder = Path(sys.argv[1])
+sys.stderr = (folder/'start.log').open('w', encoding='utf8')
+class TestDir:
+    @staticmethod
+    def tempPath():
+        return str(folder)
+ui.QDir = TestDir
+class TestWindow(ui.Assistant):
+    def __init__(self):
+        super().__init__(folder/'matches.jsonl')
+    def show(self):
+        super().show()
+        assert not self.runner.running
+        assert (folder/'zzz-auction-panel.lock').exists()
+        self.go(1)
+        self.go(2)
+        self.go(0)
+        QTimer.singleShot(50, self.close)
+    def closeEvent(self, event):
+        super().closeEvent(event)
+        (folder/'closed').touch()
+ui.Assistant = TestWindow
+sys.argv = ['panel.py']
+runpy.run_path('panel.py', run_name='__main__')
+"""
+        with TemporaryDirectory() as tmp:
+            result = subprocess.run([str(executable if executable.exists() else sys.executable),
+                                     "-X", "utf8", "-c", code, tmp], cwd=root, timeout=20,
+                                    env=dict(os.environ, QT_QPA_PLATFORM="offscreen"))
+            folder = Path(tmp)
+            self.assertEqual(result.returncode, 0, (folder/"start.log").read_text(encoding="utf8"))
+            self.assertTrue((folder/"closed").exists())
+            self.assertFalse((folder/"zzz-auction-panel.lock").exists())
+            self.assertFalse((folder/"matches.jsonl").exists())
+
+
+class FakeRunner:
+    def __init__(self):
+        self.starts, self.pending = [], []
+        self.running = False
+        self.stops = 0
+
+    def start(self, args):
+        self.starts.append(args)
+        self.running = True
+
+    def stop(self):
+        self.stops += 1
+
+    def poll(self):
+        events, self.pending = self.pending, []
+        return events
+
+
+def snap():
+    return dict(source="screen", event="snapshot", match_id="one", stage="线索购买",
+                ts="2026-12-12T10:00:00", state=dict(round=3, room=50000, spent=9000),
+                offers=[dict(id=8002, slot=2)],
+                result=dict(mean=2310000, median=2300000, low=1900000, high=2500000,
+                            bid_cap=0, effective_samples=38, warnings=["有效样本不足"],
+                            ranking=[dict(id=8002, cost=3000, gain=3500, score=500),
+                                     dict(id=8301, redundant=True, reason="已知总价", score=-3000)]))
+
+
+class WindowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with patch.dict(os.environ, QT_QPA_PLATFORM="offscreen"):
+            cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log = Path(tmp.name)/"matches.jsonl"
+        self.path = self.log.with_name("panel_settings.json")
+        self.runner = FakeRunner()
+
+    def open(self):
+        self.w = Assistant(self.log, self.runner)
+        self.w.show()
+        self.app.processEvents()
+        self.addCleanup(self.w.close)
+        self.addCleanup(setattr, self.runner, "running", False)
+        return self.w
+
+    def display(self):
+        self.app.processEvents()
+        return "\n".join(x.text() for x in self.w.page.findChildren(QLabel))
+
+    def send(self, *events):
+        self.runner.pending.extend(events)
+        self.w.poll()
+
+    def test_persist_full_form_and_never_start_on_open(self):
+        w = self.open()
+        w.tabs[2].click()
+        fields = w.page.fields
+        fields["play"].click()
+        fields["record"].click()
+        fields["room"].button(1).click()
+        fields["flow"].button(2).click()
+        for key, val in dict(games="0", max_bid="4,000,000", public_bid_cap="5,000",
+                             clue_budget="24,000").items():
+            fields[key].setText(val)
+        w.page.slider.setValue(85)
+        w.toggle_dark()
+        w.toggle_pin()
+        w.close()
+        w = self.open()
+        expected = Settings(True, False, "富豪场", 0, 24000, 4000000, 5000, 2, False, 85, True)
+        self.assertEqual(load_settings(self.path), expected)
+        self.assertEqual(w.settings, expected)
+        self.assertEqual(self.runner.starts, [])
+        self.assertIn("4,000,000", self.display())
+        w.run_button.click()
+        self.assertEqual(self.runner.starts, [expected.to_args()])
+        self.assertFalse(self.log.exists())
+        w.go(2)
+        self.assertFalse(w.page.fields["play"].isEnabled())
+        self.assertFalse(w.page.fields["games"].isEnabled())
+        w.run_button.click()
+        self.assertEqual(self.runner.stops, 1)
+        self.assertTrue(w.stopping)
+        self.runner.running = False
+        self.send(("done","已停止"))
+        self.assertFalse(w.busy)
+
+    def test_invalid_numbers_block_start_and_leave_saved_settings(self):
+        save_settings(self.path, Settings(games=4))
+        w = self.open()
+        w.go(2)
+        field = w.page.fields["games"]
+        field.setText("1000")
+        self.assertIn("运行局数", w.invalid)
+        w.run_button.click()
+        self.assertFalse(self.runner.starts)
+        self.assertEqual(load_settings(self.path).games, 4)
+        field.setText("0")
+        self.assertFalse(w.invalid)
+        QTest.mouseClick(w.run_button, Qt.LeftButton)
+        self.assertEqual(self.runner.starts[0].games, 0)
+        self.assertEqual(load_settings(self.path).games, 0)
+
+    def test_bad_config_falls_back_without_auto_clicking(self):
+        self.path.write_text('{"play":"yes"}', encoding="utf8")
+        w = self.open()
+        self.assertIn("无法读取", w.notice)
+        self.assertFalse(w.settings.play)
+        self.assertFalse(self.runner.starts)
+
+    def test_manual_live_advice_without_writing_or_reading_an_archive(self):
+        save_settings(self.path, Settings(record=False, games=0))
+        with patch("assistant_ui.recent_matches", side_effect=AssertionError("unexpected read")):
+            w = self.open()
+            w.start()
+            self.send(("game","1"), ("row",snap()), ("status","估价中 · 第 3 轮 · 线索购买"),
+                      ("advice","等待核实购买按钮和剩余次数"))
+            values = self.display()
+            for token in ("2,300,000", "38，低于 40", "线索优先级", "2 号", "等待核实购买", "已知总价"):
+                self.assertIn(token, values)
+            self.send(("status","等待拍卖界面"))
+            self.assertNotIn("线索优先级", self.display())
+            self.assertNotIn("等待核实购买", self.display())
+            self.send(("game","2"))
+            self.assertNotIn("2,300,000", self.display())
+            self.assertFalse(self.log.exists())
+
+    def test_replay_not_mixed_with_new_session(self):
+        end = dict(snap(), event="settlement", actual=2210000, net=-35000, won=False)
+        self.log.write_text("".join(json.dumps(x)+"\n" for x in (snap(), end)),encoding="utf8")
+        w = self.open()
+        self.assertIn("上局回顾", self.display())
+        w.go(1)
+        self.assertIn("-35,000", self.display())
+        w.review(w.matches[0])
+        self.assertIn("历史线索评分", self.display())
+        self.assertIn("2,210,000", self.display())
+        w.start()
+        self.assertIsNone(w.snap)
+        self.assertNotIn("2,210,000", self.display())
+
+    def test_compact_preserves_live_view_and_returns_to_full_size_for_settings(self):
+        w = self.open()
+        width = w.width()
+        w.toggle_compact()
+        self.assertLess(w.width(), width)
+        w.go(2)
+        self.assertEqual(w.width(), width)
+        self.assertTrue(load_settings(self.path).compact)
+        w.start()
+        self.send(("game", "1"), ("row", snap()), ("status", "记录中 · 第 3 轮 · 线索购买"))
+        self.assertTrue(w.small)
+        self.assertIn("2,300,000", self.display())
+        self.assertIn("暂停付款", self.display())
+        w.toggle_compact()
+        self.assertFalse(w.small)
+        self.assertIn("线索优先级", self.display())
+        self.assertEqual(len(self.runner.starts), 1)
+
+    def test_low_sample_final_displays_cap_and_distinguishes_next_step(self):
+        from auction.bidding import SAMPLE_WARNING
+        w = self.open()
+        w.start()
+        frame = snap()
+        frame.update(stage="最终拍卖", final=dict(highest=2250000,step=250000,preview=2000000))
+        frame["state"]["round"] = 5
+        frame["result"].update(low_sample_bid="p50", bid_cap=2000000, warnings=[SAMPLE_WARNING],
+                               low_sample_caps=dict(p10=1750000, p25=2000000, p50=2000000))
+        self.send(("game", "1"), ("row", frame), ("status", "记录中 · 第 5 轮 · 最终拍卖"))
+        self.assertIn("低样本上限  ·  P50", self.display())
+        self.assertIn("下一档 2,500,000 超过上限 2,000,000", self.display())
+        self.assertNotIn("暂停付款", self.display())
+        w.toggle_compact()
+        self.assertIn("低样本上限  ·  P50", self.display())
+        self.assertNotIn("暂停付款", self.display())
+
+    def test_close_requests_stop_and_waits_for_cleanup(self):
+        w = self.open()
+        w.start()
+        w.close()
+        self.assertTrue(w.isVisible())
+        self.assertEqual(self.runner.stops, 1)
+        self.runner.running = False
+        self.send(("done","已停止"))
+        self.assertFalse(w.isVisible())
