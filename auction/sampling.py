@@ -1,7 +1,8 @@
 """Conditional catalogue sampling with exact arithmetic and soft aggregate evidence."""
 import numpy as np
 from .catalog import A, Q, V, PAD, MASK, GRADES, CATS, prior
-from . import red, packing
+from . import red, packing, extremes, price_support, witness
+from .z_preview import weight_preview
 
 SCORE_BATCH = 2048
 
@@ -106,7 +107,7 @@ def _draw_hidden(e, rng, fixed, rem, mass, w, guide):
     return extra
 
 
-def _draw_boards(e, room, rng, size, *, guide=False):
+def _draw_boards(e, room, rng, size, *, guide=False, plans=()):
     counts, p, _ = prior(room)
     k = e.known
     # Retain correlations between grade counts by sampling entire historical
@@ -118,6 +119,7 @@ def _draw_boards(e, room, rng, size, *, guide=False):
     fixed = np.empty((n,len(e.pools)), dtype=np.int16)
     for i,pool in enumerate(e.pools):
         fixed[:,i] = draw(rng,mass*pool,n)
+    price_support.draw_joint(e.price_plans, fixed, mass, rng)
     seen = np.column_stack([(Q[fixed]==j).sum(1) for j in range(5)])
     w = np.zeros(n)
     total_constraint = k.get(8201)
@@ -143,6 +145,11 @@ def _draw_boards(e, room, rng, size, *, guide=False):
         elif not np.any(remain_prob[Q==j]):
             a[:] = obs
         else:
+            if q in e.grid.grade_min and total_constraint is None:
+                # Keep a quarter of the original proposals. An uncertain
+                # dashed mark must never make a grade mandatory.
+                minimum = np.maximum(e.grid.grade_min[q], obs + e.grid.hidden_min[q])
+                np.maximum(a, minimum, out=a, where=np.arange(n) % 4 != 0)
             if q in e.counts or q in e.domains:
                 d = np.array(sorted(e.counts.get(q) or e.domains[q]))
                 distances = np.abs(a[:,None]-d)
@@ -170,11 +177,21 @@ def _draw_boards(e, room, rng, size, *, guide=False):
     for j in range(5):
         if not np.any(remain_prob[Q==j]):
             rem[:,j] = 0
-    extra = _draw_hidden(e, rng, fixed, rem, remain_prob, w, guide)
+    # Conditional single-item draws need exchangeable hidden slots by grade.
+    extra = _draw_hidden(e, rng, fixed, rem, remain_prob, w, guide and not plans)
     board = np.column_stack((fixed,extra))
     red.condition(e,board,w,p,rng)
     if not np.any(np.isfinite(w)):
         raise ValueError('没有找到兼容的红色组合，请核对线索及完整品类')
+    extremes.condition(e,board,w)
+    if plans:
+        witness.condition(e,plans,board,w,p,rng)
+    try:
+        price_support.parity(e,board,w)
+    except ValueError as exc:
+        if plans:
+            raise witness.Miss(str(exc)) from exc
+        raise
     return board,w
 
 
@@ -202,10 +219,32 @@ def _per_cell(e,scope,cnt,sizes):
     return areas,target
 
 
-def _score(e,board,w):
+def _weight_skill(e, board, w):
+    """A tentative reveal can only discount additional hidden items once."""
+    cats = e.state.get('likely_complete_cats')
+    if not isinstance(cats, (list, tuple)) or e.state.get('agent', '叶瞬光') != '叶瞬光':
+        return
+    for cat in CATS:
+        # Prefer independent numerical evidence or a confirmed reveal.
+        if cat not in cats or cat in e.complete or e.groups.get(cat):
+            continue
+        if sum(item.get('cat') == cat for item in e.state.get('items', ())) < 2:
+            continue
+        if not (e.hidden & MASK[cat]).any():
+            continue
+        extra = MASK[cat][board[:,len(e.pools):]].any(axis=1)
+        w[extra] -= np.log(1.5)
+        note = f'叶瞬光疑似揭示整类{cat}，仅将另有隐藏同类的组合权重降至 2/3'
+        if note not in e.deductions:
+            e.deductions.append(note)
+
+
+def _score(e,board,w, *, hidden_value=None, plans=(), legacy_witness=False):
     """Apply the same evidence to a bounded slice, updating its log weights."""
     k,n = e.known,len(board)
     e.grid.weight(board,w)
+    weight_preview(e,board,w)
+    _weight_skill(e,board,w)
     area = A[board]
     money = V[board]
     cells = area.sum(1)
@@ -215,14 +254,15 @@ def _score(e,board,w):
     distance = cells - np.clip(cells,lo,hi)
     w -= .5*(distance/3.0)**2
     if 8001 in k:
-        w[Q[board].max(1)!=GRADES.index(k[8001])] -= 30
-    for key in (8106,8401,8402):
-        if key not in k:
-            continue
-        rank = area if key==8402 else Q[board]
-        peak = rank==rank.max(1)[:,None]
-        match = (area if key==8106 else money)==k[key]
-        w += np.log(.002+(match & peak).sum(1)/peak.sum(1))
+        wrong_top = Q[board].max(1) != GRADES.index(k[8001])
+        if not legacy_witness and any(key in k for key in witness.KEYS):
+            # A matching price at a lower grade is not a valid witness for
+            # the observed highest grade, even when every draw missed it.
+            w[wrong_top] = -np.inf
+        else:
+            w[wrong_top] -= 30
+    locked = np.zeros_like(board,dtype=bool)
+    witness.score(e, board, w, area, money, locked, plans, legacy_witness)
     # Every piece of evidence refers to the same sampled board.
     updates = []
     for scope,facts in e.groups.items():
@@ -255,12 +295,13 @@ def _score(e,board,w):
         updates.append((mask,target))
     # For intersecting known totals use iterative proportional fitting.
     # Hold catalogue-identified items fixed while fitting the residual.
-    locked = np.zeros_like(board,dtype=bool)
     if e.red and any(v is not None for v in e.red.targets.values()):
         locked |= Q[board]==4
     for i,mask in enumerate(e.pools):
         if np.ptp(V[mask])==0:
             locked[:,i] = True
+    for indices, *_ in e.price_plans:
+        locked[:,indices] = True
     adjustable = []
     for mask,target in updates:
         fixed_sum = (money*(mask & locked)).sum(1)
@@ -283,21 +324,45 @@ def _score(e,board,w):
             wanted = np.array([by_total[price] for price in tgt])
             w -= np.minimum(12,2*((area>0).sum(1)-wanted)**2)
         y = tgt
-    return cells,np.clip(y,e.floor,e.ceiling)
+    y = np.clip(y,e.floor,e.ceiling)
+    if hidden_value is not None:
+        # The prefix is exactly the solid outlines. Split *after* fitting
+        # overlapping group totals. Respect known prices when a whole-box
+        # target subsequently corrects the sum.
+        # price_support.reserve may append a proven but still unlocated
+        # item. It belongs to the hidden part despite having a fixed slot.
+        n = len(e.state.get("items", ()))
+        fixed = (money * locked).sum(1)
+        variable = np.maximum(money.sum(1) - fixed, 0)
+        free_hidden = (money[:, n:] * ~locked[:, n:]).sum(1)
+        share = np.divide(free_hidden, variable, out=np.zeros_like(variable), where=variable > 0)
+        hidden_value[:] = ((money[:, n:] * locked[:, n:]).sum(1)
+                           + np.maximum(y-fixed, 0) * share)
+    return cells,y
 
 
-def sample(e, room, rng, size=4096, *, guide=False):
-    board,w = _draw_boards(e,room,rng,size,guide=guide)
+def sample(e, room, rng, size=4096, *, guide=False, parts=None, legacy_witness=False):
+    plans = () if legacy_witness else witness.forced(e)
+    board,w = _draw_boards(e,room,rng,size,guide=guide,plans=plans)
     # Keep the draw order, packing pass and resampling global. Intermediate
     # per-item prices, masks and fitting arrays only need one batch at a time.
     cells = np.empty(len(board),dtype=np.int64)
     y = np.empty(len(board),dtype=float)
+    hidden = np.empty_like(y) if parts is not None else None
     for offset in range(0,len(board),SCORE_BATCH):
         part = slice(offset,offset+SCORE_BATCH)
-        cells[part],y[part] = _score(e,board[part],w[part])
+        cells[part],y[part] = _score(e,board[part],w[part],plans=plans,legacy_witness=legacy_witness,
+                                    hidden_value=None if hidden is None else hidden[part])
+    if not np.isfinite(w).any():
+        raise witness.Miss('没有采到符合最高品质或最大占格单件线索的组合')
+    for note in witness.describe(plans):
+        if note not in e.deductions:
+            e.deductions.append(note)
     weights = np.exp(w-w.max())
     weights /= weights.sum()
     weights = packing.condition(e,board,cells,weights)
     effective = 1/np.sum(weights**2)
     select = draw(rng,weights,size)
+    if parts is not None:
+        parts["hidden_value"] = hidden[select]
     return board[select], y[select], effective

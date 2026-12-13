@@ -13,6 +13,7 @@ import numpy as np
 
 from .catalog import AGENTS, CATS, DATA, GRADES, GROUPS, ROOMS, ROOT, normalize_cat
 from .geometry import tile
+from .receipts import receipt_issue
 
 VERSION = 2
 WIDTH = 6
@@ -164,7 +165,7 @@ def _matches(rows):
                for _, _, row in events):
             continue
         settled = [e for e in events if e[2].get("actual") is not None]
-        if not settled:
+        if not settled or any(receipt_issue(row) for _, _, row in settled):
             continue
         stamp, index, final = settled[0]
         try:

@@ -4,17 +4,18 @@ import json
 import os
 
 from .metadata import AGENTS, DATA, LOG, ROOMS
-from .bidding import SAMPLE_WARNING, ceiling
+from .bidding import DEFAULT_NORMAL_BID, SAMPLE_WARNING, ceiling
 
 # Tiny matrix operations here do not need a BLAS workspace per logical CPU.
 # Set this before either NumPy or SciPy starts, only in this process.
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 
 
-def predict(state, *, use_ai=False, seed=341, samples=4096):
+def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
     import numpy as np
     from .evidence import Evidence, number
     from .sampling import sample
+    from .witness import Miss
     from .information import rank
     from .packing import prepare
     from .averages import describe
@@ -25,6 +26,10 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
         raise ValueError('请核对场次、代理人和回合')
     spent = number(state.get('spent',0))
     e = Evidence(state)
+    if beta is None and use_ai:
+        from .beta import Beta
+        beta = Beta.load(room, state["agent"])
+    parts = {} if beta is not None else None
     prepare(e)
     e.deductions.extend(describe(e,whole=True))
     warnings = []
@@ -35,16 +40,30 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
         board, y, eff = None,np.array([value]),None
         mode = '算术锁价'
     else:
-        board,y,eff = sample(e,room,np.random.default_rng(seed),samples)
-        if eff<40:
-            # Guide the retry by count evidence without changing the payment threshold.
-            board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3,guide=True)
+        first = None
+        try:
+            first = sample(e,room,np.random.default_rng(seed),samples,parts=parts)
+        except Miss:
+            pass
+        if first is not None and first[2] >= 40:
+            board,y,eff = first
+        else:
+            try:
+                board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3,guide=True,parts=parts)
+            except Miss:
+                if first is not None:
+                    board,y,eff = first
+                else:
+                    # Never authorize a payment from a relaxed likelihood.
+                    warnings.append('未采到符合单件线索的组合，放宽单件条件仅供参考，请复核线索')
+                    board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3,
+                                         guide=True,parts=parts,legacy_witness=True)
         mode = '均价反推' if e.targets or '全箱' in e.domains else '约束采样'
         varied = np.ptp(y) > 0
         if eff < 40 or not varied:
             warnings.append(SAMPLE_WARNING)
             low_sample_final = state['round'] == 5 and eff < 40 and varied
-    low, safe, median, high = map(round,np.quantile(y,[.10,.25,.50,.90]))
+    low, safe, middle, median, high = map(round,np.quantile(y,[.10,.25,.375,.50,.90]))
     cap = 0 if warnings else ceiling(safe, room, spent)
     if e.packing and 'feasible' in e.packing:
         stats = e.packing
@@ -53,8 +72,9 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
         if not stats['feasible']:
             warnings.append('采样未找到可验证的整盘组合，请复核位置及线索')
             cap = 0
-    result = dict(engine='math-v3.2',deductions=e.deductions,packing=e.packing,layout=e.layout,
-                  mean=round(float(y.mean())),median=median,low=low,high=high,
+    result = dict(engine='math-v3.4',deductions=e.deductions,packing=e.packing,layout=e.layout,
+                  mean=round(float(y.mean())),median=median,low=low,p25=safe,p37_5=middle,high=high,
+                  normal_bid=DEFAULT_NORMAL_BID,
                   bid_cap=cap,mode=mode,ai=None,warnings=warnings,
                   effective_samples=None if eff is None else round(eff),
                   candidates=sorted((e.targets or e.domains.get('全箱',{})).values()),
@@ -69,6 +89,13 @@ def predict(state, *, use_ai=False, seed=341, samples=4096):
     if use_ai and not exact:
         from .neural import estimate
         result['ai'] = estimate(state,result)
+    if beta is not None:
+        result["beta"] = beta.estimate(state, result, e, board, parts)
+    if not exact and state['round'] == 5:
+        from .intervals import reference
+        interval = reference(state, low, high, e.floor, e.ceiling)
+        if interval is not None:
+            result['calibrated_interval'] = interval
     return result
 
 

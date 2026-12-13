@@ -16,7 +16,7 @@ def main():
     p.add_argument('file', type=Path)
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--math-only',action='store_true',help='仅数学，默认')
-    mode.add_argument('--ai',action='store_true',help='额外查看已有实验模型的参考值')
+    mode.add_argument('--ai',action='store_true',help='查看四项 AI 预测 Beta 及已有实验模型的参考值')
     p = action.add_parser('train',help='根据本机已结算记录训练指定场次、角色的模型')
     p.add_argument('--room',type=int,choices=ROOMS,default=50000)
     p.add_argument('--agent',choices=AGENTS,default='叶瞬光')

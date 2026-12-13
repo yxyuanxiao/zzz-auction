@@ -4,7 +4,7 @@ import numpy as np
 from scipy.optimize import linprog
 from .catalog import A,Q,V,MASK,ITEMS,GROUPS,CATS,GRADES,normalize_cat
 from .geometry import Grid
-from . import red, domains
+from . import red, domains, extremes, price_support
 from .averages import describe, price_step, rounded_total as lattice
 
 
@@ -74,8 +74,9 @@ def check_small_group(scope, facts, pool, mandatory):
 
 
 class Evidence:
-    def __init__(self, state):
+    def __init__(self, state, *, refine=True):
         self.state = state
+        self.refine = refine  # The offline audit also needs the pre-pruning masks.
         self.layout = self.packing = self.prefixes = None
         self.groups = {}
         self.deductions = []
@@ -150,6 +151,7 @@ class Evidence:
         if len(self.pools)>120:
             raise ValueError('藏品数量超过盘面容量')
         self.grid = Grid(state,self.pools,self.deductions)
+        self.max_area_at, self.max_price_at = extremes.locations(self)
         self.lo = max(self.lo,self.grid.end,sum(int(A[p].min()) for p in self.pools))
         if self.lo > self.hi:
             raise ValueError('已见物品超过可用格数')
@@ -177,6 +179,10 @@ class Evidence:
                         self.lo = self.hi = n
         if 8002 in self.known:
             self.targets = self.cell_domains['全箱'].copy()
+        if self.refine:
+            price_support.reserve(self)
+        self.price_plans = list(price_support.plans(self)) if self.refine else []
+        self.grid.finish(self)
         self.deductions.extend(describe(self))
 
     def bounds(self):
@@ -250,6 +256,16 @@ class Evidence:
                 if 8001 in k:
                     ok &= Q==GRADES.index(k[8001])
             else:
+                # Even a locked box total needs a price witness at the
+                # largest area. A cheaper/larger observed item can rule out
+                # the only occurrence of a price on a small rectangle.
+                largest_min = max((int(A[p & allowed].min()) for p in self.pools
+                                   if (p & allowed).any()), default=1)
+                if k.get(8201):
+                    largest_min = max(largest_min, (self.lo + k[8201] - 1) // k[8201])
+                ok &= A >= largest_min
+                if not ok.any():
+                    raise ValueError('最大占格单价与已见轮廓或全箱占格冲突')
                 allowed &= A<=A[ok].max()
             between(ok[idx].astype(int),1,120)
         for cat in sorted(self.complete | self.full_grades):
@@ -283,6 +299,7 @@ class Evidence:
             for i,pool in enumerate(self.pools):
                 if (pool & ~MASK[cat]).any():
                     self.pools[i] = pool & ~MASK[cat]
+        extremes.apply(self)
         self.red = red.prepare(self)
         self.counts = domains.tighten(self)
         whole = self.groups.get('全箱',{})
@@ -336,6 +353,9 @@ class Evidence:
                     if kind=='total' and val%50:
                         raise ValueError('总价须为 50 的倍数')
                     between(mask[idx]*col,val,val)
+        if self.refine and self.groups:
+            price_support.apply(self, parts, idx, between)
+            extremes.apply(self)
         for scope,facts in self.groups.items():
             pool = MASK[scope] & allowed
             mandatory = [p & pool for p in self.pools if np.all(MASK[scope][p])]

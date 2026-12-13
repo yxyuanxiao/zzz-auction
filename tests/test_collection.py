@@ -58,6 +58,27 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(self.read('samples'),[])
         self.assertEqual(self.read('quality')[0]['reason'],'用户停止')
 
+    def test_bid_strategy_survives_panel_and_history_without_changing_labels(self):
+        from panel_history import recent_matches, summarize
+        state = dict(self.state, round=5, options=[])
+        result = dict(self.result, p25=1850000, p37_5=2200000, normal_bid='p37.5', bid_cap=2000000)
+        live = Collector(True,persist=False)('live',state,result,stage='最终拍卖')
+        self.assertEqual(live['result'],result)
+        for mid, estimate in (('old',self.result),('new',result)):
+            writer = Collector(True,self.path)
+            writer(mid,state,estimate,stage='最终拍卖')
+            writer(mid,state,estimate,actual=2300000)
+            writer.close()
+        games = recent_matches(self.path)
+        self.assertEqual([game['last']['result'] for game in games],[result,self.result])
+        self.assertEqual(summarize(games)['mae'],300000)
+        old, new = self.read('samples')
+        self.assertEqual(old['observation']['result'],self.result)
+        self.assertEqual(new['observation']['result'],result)
+        for sample in (old,new):
+            self.assertEqual(sample['observation']['state'],state)
+            self.assertEqual(sample['label'],{'box_value':2300000})
+
     def test_label_cannot_leak(self):
         self.writer('b',self.state,self.result,stage='线索购买')
         self.writer('b',dict(self.state,known={'8206':3}),self.result,actual=7123450)

@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 from auction import predict
-from auction.catalog import A, MASK, V
+from auction.catalog import A, MASK, PAD, SHAPE, V
 from auction.evidence import Evidence
 from auction.geometry import capacity, rectangles
 from auction.sampling import sample
@@ -39,6 +39,61 @@ class BoardConstraints(unittest.TestCase):
         self.assertEqual(len(e.grid.witnesses),1)
         b,_,_ = sample(e,50000,np.random.default_rng(1),512)
         self.assertTrue((MASK['Z'][b].sum(1)==1).all())
+
+    def test_dashes_need_distinct_placements_but_can_share_one_shape(self):
+        marks = [dict(x=x,y=1,q='S') for x in (1,2,12)]
+        e = Evidence(dict(partial=marks))
+        self.assertEqual(e.grid.hidden_min, {'S': 2})
+        self.assertEqual(e.grid.grade_min, {'S': 2})
+        self.assertNotIn('S', e.groups)
+        self.assertNotIn(8201, e.known)
+        # Both boards can show one S, but only one can cover both ends.
+        s, c = [np.flatnonzero(MASK[q] & (SHAPE == 11))[0] for q in ('S', 'C')]
+        logw = np.zeros(2)
+        e.grid.weight(np.array([[s, c], [s, s]]), logw)
+        self.assertTrue(np.isfinite(logw).all())
+        self.assertLess(logw[0], logw[1])
+
+    def test_dashed_grade_residual_area_and_narrow_space(self):
+        # Each corner is isolated. Two S singles use only two of 27 S
+        # cells, so a minimum of three more items is required (max 12).
+        items = [dict(x=x,y=y,w=1,h=1,q='B') for x,y in ((2,1),(1,2),(11,1),(12,2))]
+        marks = [dict(x=x,y=1,q='S') for x in (1,12)]
+        e = Evidence(dict(items=items, partial=marks, known={8104:27}))
+        self.assertEqual(e.grid.grade_min, {'S':5})
+        self.assertEqual(e.grid.hidden_min, {'S':5})
+        self.assertEqual(e.grid.count_min, 9)
+        self.assertNotIn('count', e.groups['S'])
+        # Meeting the grade count alone doesn't supply two required singles.
+        b = np.flatnonzero(MASK['B'] & (SHAPE == 11))[0]
+        s, large = [np.flatnonzero(MASK['S'] & (SHAPE == shape))[0] for shape in (11, 12)]
+        logw = np.zeros(2)
+        e.grid.weight(np.array([[b]*4 + [s] + [large]*4, [b]*4 + [s]*2 + [large]*3]), logw)
+        self.assertLess(logw[0], logw[1])
+
+    def test_dashed_cell_floor_guides_without_rewriting_observed_extent(self):
+        e = Evidence(dict(known={'min_cells':100}, partial=[dict(x=12,y=9,q='S')]))
+        self.assertEqual(e.grid.cell_min, 108)
+        self.assertEqual(e.known['min_cells'], 100)
+        self.assertEqual((e.lo,e.hi), (100,120))
+        large = np.flatnonzero(MASK['S'] & (SHAPE == 43))[0]
+        logw = np.zeros(2)
+        e.grid.weight(np.array([[large]*8 + [PAD], [large]*9]), logw)
+        self.assertTrue(np.isfinite(logw).all())
+        self.assertLess(logw[0], logw[1])
+
+    def test_untrusted_or_conflicting_dashes_do_not_override_counts(self):
+        first = dict(x=1,y=1,q='S')
+        for state in (dict(partial=[first,dict(first,q='C')]),
+                      dict(partial=[dict(first,confirmed_dashed=False)]),
+                      dict(partial=[first,dict(first,x=12)],known={8205:1}),
+                      dict(partial=[first],items=[dict(first,w=1,h=1)]),
+                      dict(partial=[first],items=[dict(w=1,h=1,q='S')])):
+            with self.subTest(state=state):
+                e = Evidence(state)
+                self.assertFalse(e.grid.grade_min)
+                self.assertFalse(e.grid.hidden_min)
+                self.assertFalse(e.grid.count_min)
 
     def test_tied_highest(self):
         with self.assertRaises(ValueError):

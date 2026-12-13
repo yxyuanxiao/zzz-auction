@@ -46,6 +46,14 @@ class NeuralTests(unittest.TestCase):
         for state in [dict(self.state, agent="妮可"), dict(self.state, room=0)]:
             self.assertIsNone(neural.estimate(state, self.result, self.path))
 
+    def test_direct_raw_training_also_excludes_unfinished_reveal(self):
+        rows = fixture(neural.MIN_MATCHES + 1)
+        end = rows[3]
+        end.update(event="settlement", source="screen",
+                   settlement_board=dict(grid=[[int(y < 4)]*12 for y in range(10)]),
+                   state=dict(end["state"], items=[dict(x=x, y=8, w=1, h=1) for x in (1, 2)]))
+        self.assertEqual(len(neural._matches(rows)[1]), neural.MIN_MATCHES)
+
     def test_test_labels_cannot_affect_learning_or_gate(self):
         a = neural.train(self.rows, self.path)
         params = json.loads(self.path.read_text(encoding="utf-8"))["net"]

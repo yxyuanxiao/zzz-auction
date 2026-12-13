@@ -9,15 +9,23 @@ from tempfile import TemporaryDirectory
 from . import _record
 from .metadata import DATA, LOG, AGENTS, ROOMS
 from .boards import save_crop, training_board
+from .receipts import receipt_issue, verified_bid
+from .dividends import received
+from .item_memory import screen_state
+from . import intervals
 
 SCHEMA = 1
 STATE = ('room','agent','round','items','known','complete_cats','complete_grades','revealed_ids',
-         'category_reveals','category_counts','group_facts','partial','spent','options','costs')
-RESULT = ('mean','median','low','high','bid_cap','effective_samples','mode','warnings','ranking',
-          'deductions','engine','packing','layout','candidates','low_sample_caps','low_sample_bid')
+         'category_reveals','category_counts','group_facts','partial','spent','options','costs',
+         'extremes','z_preview','item_memory','likely_complete_cats')
+RESULT = ('mean','median','low','p25','p37_5','high','bid_cap','effective_samples','mode','warnings','ranking',
+          'deductions','engine','packing','layout','candidates','normal_bid','low_sample_caps','low_sample_bid','beta',
+          'calibrated_interval')
 DETAILS = ('stage','offers','confirmed_clues','stats','final','action','selected_clue',
-           'selected_cost','slot','submitted_bid','confirmed_bid','won','net','expense',
-           'shop_seconds','next_preview','spend_read','balance_read','can_continue','confirm_bid')
+           'selected_cost','slot','purchase_retry','submitted_bid','bid_left_before','confirmed_bid','won','net','expense',
+           'expected_bid','rejected_bid',
+           'shop_seconds','next_preview','spend_read','balance_read','can_continue','confirm_bid',
+           'rush','rush_closed')
 
 
 def subset(obj, keys):
@@ -45,6 +53,10 @@ class Collector:
             raise ValueError('事件类型和结算标记不一致')
         self.match_id = match_id
         details = subset(extra,DETAILS)
+        if event=='settlement' and type(extra.get('winner_cost')) is int and extra['winner_cost'] > 0:
+            details['winner_cost'] = extra['winner_cost']
+        if event=='settlement' and 'confirmed_bids' in extra:
+            details['confirmed_bids'] = extra['confirmed_bids']
         if event=='settlement' and isinstance(extra.get('settlement_board'),dict):
             details['settlement_board'] = board = dict(extra['settlement_board'])
             if self.path is not None:
@@ -147,12 +159,18 @@ def snapshot(row):
     return dict(ts=row['ts'],seq=row.get('seq'),stage=row.get('stage'),
                 state=subset(row['state'],STATE),result=subset(row['result'],RESULT),
                 offers=row.get('offers',[]),confirmed_clues=row.get('confirmed_clues',[]),
-                final=row.get('final',{}),**subset(row,('stats','confirmed_bid','shop_seconds')))
+                final=row.get('final',{}),**subset(row,('stats','confirmed_bid','shop_seconds',
+                                                        'rush','rush_closed')))
 
 
 def _gain(before, hit):
     """Differences observed at confirmation, without attributing them to a specific card."""
     after = hit['state']
+    try:
+        prior = screen_state(before).get('items', [])
+        items = [m for m in screen_state(after).get('items', []) if m not in prior]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        items = []
     groups = {}
     for key,values in after.get('group_facts',{}).items():
         new = {k:v for k,v in values.items() if k not in before.get('group_facts',{}).get(key,{})}
@@ -167,12 +185,17 @@ def _gain(before, hit):
                 category_counts={k:v for k,v in after.get('category_counts',{}).items()
                                  if k not in before.get('category_counts',{})},
                 revealed_ids=sorted(set(after.get('revealed_ids',[]))-set(before.get('revealed_ids',[]))),
-                items=[m for m in after.get('items',[]) if m not in before.get('items',[])],
+                extremes=[m for m in after.get('extremes',[]) if m not in before.get('extremes',[])],
+                items=items,
                 partial=[m for m in after.get('partial',[]) if m not in before.get('partial',[])])
 
 
 def classify(mid, rows):
     report = dict(match_id=mid,events=len(rows),status='rejected',reason='',samples=0)
+    # Keep the final personal bid in the audit only, never in earlier features.
+    price = max((p for row in rows if (p := verified_bid(row))), default=None)
+    if price:
+        report['confirmed_bid'] = price
     def reject(why):
         report['reason'] = why
         return report,[],[]
@@ -181,6 +204,10 @@ def classify(mid, rows):
         report.update(status='incomplete',reason=rows[-1].get('reason') or '缺少已核实的结算')
         return report,[],[]
     end, label = endpoints[0]
+    for _, receipt in endpoints:
+        issue = receipt_issue(receipt)
+        if issue:
+            return reject(issue)
     amount = label.get('actual')
     if type(amount) not in (int,float) or not 0<amount<100_000_000 or amount%50:
         return reject('箱值无效')
@@ -214,6 +241,10 @@ def classify(mid, rows):
                   play=bool(label.get('play')),settled_at=label['ts'])
     report.update(common,duplicate_settlements=len(endpoints)-1,
                   warnings=sum(bool(r['result'].get('warnings')) for _,r in obs))
+    if type(label.get('winner_cost')) is int:
+        report['winner_cost'] = label['winner_cost']
+    if (dividend := received(label)) is not None:
+        report['received_dividend'] = dividend
     latest = {r['state']['round']:r for _,r in obs}
     samples = [dict(common,round=turn,observation=snapshot(r),label={'box_value':amount})
                for turn,r in latest.items()]
@@ -229,7 +260,7 @@ def classify(mid, rows):
             continue
         seen.add(key)
         later = [x for x in rows[i+1:end] if x['state']['round']==turn]
-        attempts = [subset(x,('slot','selected_clue','selected_cost','ts','action'))
+        attempts = [subset(x,('slot','selected_clue','selected_cost','ts','action','purchase_retry'))
                     for x in later if x.get('event')=='action' and x.get('selected_clue') in opts
                     and x.get('stage')==r.get('stage') and r.get('stage') in ('线索购买','线索拍卖')]
         hit = next((x for x in later if x.get('stage')==r.get('stage')
@@ -258,7 +289,12 @@ def _board_label(rows, samples, report):
             report['board_issues'] = board['issues']
         report['board_image'] = bool(board.get('image'))
     value = end['actual']
-    clean = training_board(board,samples[-1]['observation']['state'],value)
+    try:
+        observed = screen_state(samples[-1]['observation']['state'])
+    except (KeyError, TypeError, ValueError, AttributeError):
+        report['board_status'] = 'unavailable'
+        return None
+    clean = training_board(board,observed,value)
     if clean:
         report.update(board_status='complete',board_items=len(clean['items']),
                       board_identified=clean['identified'],board_graded=clean['graded'])
@@ -272,6 +308,7 @@ def _write_rows(stream, rows):
 
 def _export(path, folder):
     failed = []
+    intervals_seen = intervals.Scores()
     status = Counter()
     profiles = defaultdict(Counter)
     samples = decisions = boards = 0
@@ -287,6 +324,7 @@ def _export(path, folder):
             _write_rows(observations,snapped)
             _write_rows(choices,cards)
             if snapped:
+                intervals_seen.add(snapped[-1])
                 label = _board_label(rows,snapped,report)
                 if label:
                     _write_rows(layouts,[dict(subset(report,('match_id','room','agent','version',
@@ -300,6 +338,7 @@ def _export(path, folder):
             samples += len(snapped)
             decisions += len(cards)
             del rows, snapped, cards
+    intervals_seen.save(folder)
     return dict(matches=sum(status.values()),complete=status['complete'],incomplete=status['incomplete'],
                 rejected=status['rejected'],samples=samples,decisions=decisions,boards=boards,
                 damaged_lines=failed,profiles=[dict(room=r,agent=a,**c) for (r,a),c in profiles.items()])
@@ -315,7 +354,7 @@ def rebuild(path=LOG):
         summary = _export(path,folder)
         (folder/'summary.json').write_text(
             json.dumps(summary,ensure_ascii=False,allow_nan=False,indent=2)+'\n',encoding='utf8')
-        for name in ('samples.jsonl','decisions.jsonl','boards.jsonl','quality.jsonl','summary.json'):
+        for name in ('samples.jsonl','decisions.jsonl','boards.jsonl','quality.jsonl',intervals.FILENAME,'summary.json'):
             (folder/name).replace(target/name)
     return summary
 
