@@ -12,13 +12,12 @@ from PySide6.QtWidgets import (QApplication, QFrame, QMessageBox, QSizeGrip, QVB
                                QWidget)
 
 from auction.metadata import LOG
-from auction.bidding import selected_quantile
-from auction.rush import VERDICTS
+from panel_live import LivePage
 from panel_form import Preferences
 from panel_history import recent_matches
 from panel_runner import Runner
 from panel_settings import FLOWS, Settings, load_settings, save_settings
-from panel_views import Views, bid_cap_label, bid_mode_summary, bid_summary, money, public_bid_summary
+from panel_views import Views, bid_mode_summary, bid_summary, money, public_bid_summary
 from panel_widgets import DARK, LIGHT, Page, box, button, icon, label, line, row, style
 
 
@@ -83,6 +82,7 @@ class Assistant(QWidget, Views):
 
     def reset_view(self):
         self.snap = self.end = self.live_rush = None
+        self.reading_ready = True
         self.status = self.advice = self.decision = self.game = ""
 
     def header(self):
@@ -339,7 +339,24 @@ class Assistant(QWidget, Views):
             stack.addWidget(self.tip("手动模式只给建议，不点击。"
                                      + ("结算时请将鼠标移出棋盘。" if s.record else "本次读数仅在内存显示。")))
 
+    def live_tools(self, page):
+        tools = row()
+        for name, glyph, action in (("手填估价", "edit", self.open_manual), ("运行日志", "log", lambda: self.go(3))):
+            b = button(" " + name, action, "segment", glyph, self.c["muted"])
+            b.setDisabled(self.busy and glyph == "edit")
+            tools.addWidget(b, 1)
+        page.stack.addLayout(tools)
+
+    def showing_match(self):
+        return self.busy and not self.stopping and self.snap is not None and self.end is None
+
+    def is_current(self):
+        return bool(self.showing_match() and self.snap.get("stage") and self.snap["stage"] in self.status
+                    and f"第 {self.snap['state'].get('round')} 轮" in self.status)
+
     def live_page(self):
+        if self.showing_match():
+            return LivePage(self)
         page = Page()
         s = self.settings
         stage = "待启动"
@@ -358,42 +375,11 @@ class Assistant(QWidget, Views):
             stack.addWidget(self.text("准备好后，启动自动操作" if s.play else "准备好后，点击「开始读屏」", "ink", 19, True))
             stack.addWidget(self.text("请在选场页选好叶瞬光和场次，启动后切回游戏。" if s.play and s.flow != 1
                                       else "选好叶瞬光后手动匹配。进入对局，估价与线索推荐会自动更新。", "muted"))
-        current = (self.snap and self.busy and not self.end and not self.stopping
-                   and self.snap.get("stage") and self.snap["stage"] in self.status
-                   and f"第 {self.snap['state'].get('round')} 轮" in self.status)
         if self.small:
             if self.end and self.snap:
                 stack.addWidget(self.title("结算箱值   " + money(self.end.get("actual"))))
                 stack.addWidget(self.text(bid_summary(self.end.get("confirmed_bid"))))
                 stack.addWidget(self.text("本局净收益   " + money(self.end.get("net"), True)))
-            elif current:
-                result = self.snap["result"]
-                quantile = selected_quantile(result)
-                paused = [] if quantile else result.get("warnings") or []
-                cap = "暂停付款" if paused else money(result.get("bid_cap"))
-                stack.addWidget(line())
-                stack.addLayout(row(self.tip("箱值 P50"), None, self.text(money(result.get("median")), "ink", 18, True, False)))
-                title = bid_cap_label(result, quantile)
-                stack.addLayout(row(self.text(title, "muted", 12, wrap=False), None,
-                                    self.text(cap, "bad" if paused else "accent" if quantile else "good", 17, True, False)))
-                if s.play and s.max_bid and self.snap.get("stage") == "最终拍卖":
-                    stack.addWidget(self.tip(bid_mode_summary(s), "blue"))
-                elif s.play and self.snap.get("stage") == "线索拍卖":
-                    stack.addWidget(self.tip("公共线索竞价  " + public_bid_summary(s), "blue"))
-                if self.live_rush:
-                    hint = self.live_rush
-                    verdict = VERDICTS.get(hint["decision"], "待核实")
-                    color = "good" if hint["decision"] == "consider" else "blue"
-                    detail = ("比等待 " + money(hint["delta"], True) if "rush_dividend" in hint
-                              else "费用 " + money(hint.get("fee")))
-                    stack.addWidget(self.text(f"AI 抢拍  ·  {verdict}    {detail}", color, 13, True))
-                    stack.addWidget(self.tip(hint["reason"]))
-                if paused:
-                    stack.addWidget(self.tip(str(paused[0]), "bad"))
-                elif self.advice or self.decision:
-                    stack.addWidget(self.text(self.advice or self.decision, "accent", 13, True))
-                self.interval_lines(stack, result, compact=True)
-                self.compact_beta(stack, result.get("beta"))
             elif not self.busy and s.play:
                 stack.addWidget(self.tip(f"个人线索 {money(s.clue_budget)} / 局"))
                 stack.addWidget(self.tip("公共线索竞价  " + public_bid_summary(s)))
@@ -406,26 +392,16 @@ class Assistant(QWidget, Views):
         if self.busy and not self.stopping:
             if not self.snap:
                 stack.addWidget(self.tip("请切回游戏并保持前台，F8 停止。" if s.play else "可切换窗口，游戏请勿最小化。"))
-            if self.advice and current:
-                stack.addWidget(self.text(("核验  " if s.play else "建议  ") + self.advice, "accent", 14, True))
-            if self.decision and current and (not self.advice or self.advice not in self.decision):
-                stack.addWidget(self.tip("最近操作记录  " + self.decision, "muted"))
         if self.end and self.snap:
             self.settlement(page, self.end, self.snap, self.end.get("confirmed_bids", ()))
         if self.snap:
-            if not current:
-                page.stack.addWidget(self.tip("上次拍前快照  ·  非实时建议"))
-            self.snapshot(page, self.snap, not current, self.live_rush if current else None)
+            page.stack.addWidget(self.tip("上次拍前快照  ·  非实时建议"))
+            self.snapshot(page, self.snap, historic=True)
             if self.end:
                 self.final_board(page, self.end)
         if not self.busy or not self.snap:
             self.configuration(page)
-        tools = row()
-        for name, glyph, action in (("手填估价", "edit", self.open_manual), ("运行日志", "log", lambda: self.go(3))):
-            b = button(" " + name, action, "segment", glyph, self.c["muted"])
-            b.setDisabled(self.busy and glyph == "edit")
-            tools.addWidget(b, 1)
-        page.stack.addLayout(tools)
+        self.live_tools(page)
         if not self.busy and not self.snap and self.last_game:
             self.recent_card(page, self.last_game)
         elif not self.snap:
@@ -490,11 +466,17 @@ class Assistant(QWidget, Views):
             self.status = "停止中，正在释放窗口并完成收尾"
             self.render()
 
+    def _display_state(self):
+        return (self.busy, self.game, self.status, self.advice, self.decision, self.live_rush,
+                self.reading_ready, self.failure, id(self.snap), id(self.end))
+
     def poll(self):
         events = self.runner.poll()
         if not events:
             return
+        before = self._display_state()
         reset = False
+        logged = False
         for kind, value in events:
             if kind == "game":
                 self.reset_view()
@@ -503,6 +485,9 @@ class Assistant(QWidget, Views):
             elif kind == "status":
                 if not self.stopping:
                     self.status = value
+                    if self.snap and not self.is_current():
+                        self.advice = self.decision = ""
+                        self.live_rush = None
             elif kind == "row":
                 event = value.get("event")
                 if event == "snapshot":
@@ -510,13 +495,21 @@ class Assistant(QWidget, Views):
                     if (value.get("match_id"), value.get("stage"), value["state"].get("round")) != (
                             old.get("match_id"),old.get("stage"),old.get("state",{}).get("round")):
                         self.decision = self.advice = ""
-                        reset = True
+                        self.live_rush = None
+                        reset = reset or not old or old.get("match_id") != value.get("match_id")
                     self.snap, self.end = value, None
+                    self.reading_ready = True
                 elif event == "settlement":
                     if self.snap and value.get("match_id") == self.snap.get("match_id"):
                         self.end = value
                         self.advice = self.decision = ""
+                        self.live_rush = None
                         reset = True
+            elif kind == "ready":
+                self.reading_ready = value
+                if not value:
+                    self.advice = ""
+                    self.live_rush = None
             elif kind == "decision":
                 self.decision = value
             elif kind == "rush":
@@ -533,12 +526,21 @@ class Assistant(QWidget, Views):
             if kind in ("log", "decision", "error", "done") and value:
                 if not self.messages or self.messages[-1][1] != value:
                     self.messages.append((datetime.now().strftime("%H:%M:%S"), value))
+                    logged = True
         if self.closing and not self.runner.running:
             self.close()
-        elif self.tab in (0,3) or not self.busy:
+        elif self.tab == 3 and logged:
             self.render(keep_scroll=not reset)
-        else:
-            self.footer()
+        elif self.tab == 0 and (reset or before != self._display_state()):
+            if (not reset and self.showing_match() and isinstance(self.page, LivePage)
+                    and self.page.match_id == self.snap.get("match_id")):
+                try:
+                    self.page.refresh(self)
+                    return
+                except (TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError):
+                    # Fall through to the usual malformed-record error page.
+                    pass
+            self.render(keep_scroll=not reset)
 
     def closeEvent(self, event):
         if self.runner.running:

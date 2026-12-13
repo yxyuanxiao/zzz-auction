@@ -3,6 +3,7 @@ import re
 from unicodedata import normalize
 
 from auction.bidding import DEFAULT_PUBLIC_STOP_SECONDS, check_public_stop
+from auction.card_order import order_key
 from auction.metadata import CLUES
 
 
@@ -282,7 +283,7 @@ class PublicBids:
             candidates.append((score,price,slot,clue))
 
         # The best card may already exceed the cap on the first observation.
-        candidates.sort(key=lambda c: (-c[0],c[1],c[2]))
+        candidates.sort(key=lambda c: (*order_key(c[0], c[1], c[3]), c[2]))
         if not last and candidates:
             _, price, slot, _ = candidates[0]
             if price > limit:

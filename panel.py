@@ -920,6 +920,9 @@ class Panel:
         subtitle = "历史估价" if historical else r.get("mode", "等待数据")
         self.mode.config(text=f"{heading}   /   {subtitle}", fg=color)
         deductions = list(r.get("deductions") or [])
+        for card in r.get("ranking") or ():
+            if card.get("basis"):
+                deductions.append(f"{title(int(card['id']))} · {card['basis']}")
         if r.get("beta"):
             deductions.insert(0, beta_summary(r["beta"]))
         interval = calibrated_interval(r)

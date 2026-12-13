@@ -8,6 +8,7 @@ from typing import Optional
 from uuid import uuid4
 
 from auction.boards import CATALOG, consensus
+from auction.card_order import order_key
 from auction.bidding import (DEFAULT_LOW_SAMPLE_BID, DEFAULT_FINAL_BID_MODE, DEFAULT_MINIMUM_BID_SECONDS,
                              DEFAULT_FINAL_STOP_SECONDS, DEFAULT_PUBLIC_STOP_SECONDS,
                              DEFAULT_NORMAL_BID, check_normal_bid, normal_policy,
@@ -138,6 +139,24 @@ def own_final_bid(final, *, include_zero=False):
         return prices[0]
 
 
+def _available_offers(frame):
+    return [o for o in frame.get("offers", [])
+            if o.get("id")
+            and not any(o.get(k) for k in ("locked", "obtained", "won", "closing"))
+            and o.get("who") != 1 and o.get("cost") is not None]
+
+
+def _positive(row):
+    return (not row.get("redundant") and not row.get("reason")
+            and type(row.get("score")) is int and row["score"] > 0)
+
+
+def _choice_order(choice):
+    # Mirror auction.information.rank, using slot only for identical offers.
+    score, slot, price, clue = choice
+    return (*order_key(score, price, clue), slot)
+
+
 def metadata(frame):
     """Explicit allowlist. Never persist raw OCR text, screenshots or balances."""
     stage = frame["stage"]
@@ -207,7 +226,7 @@ class Match:
                  play=False, final_bid_mode=DEFAULT_FINAL_BID_MODE,
                  minimum_bid_seconds=DEFAULT_MINIMUM_BID_SECONDS,
                  final_stop_seconds=DEFAULT_FINAL_STOP_SECONDS,
-                 public_stop_seconds=DEFAULT_PUBLIC_STOP_SECONDS, beta=None):
+                 public_stop_seconds=DEFAULT_PUBLIC_STOP_SECONDS, beta=None, refresh_snapshot=None):
         check_final_options(final_bid_mode, minimum_bid_seconds, final_stop_seconds)
         check_normal_bid(normal_bid)
         self.normal_bid = normal_bid
@@ -245,7 +264,7 @@ class Match:
         self.board_retries = 0
         self.turn = self.spent = 0
         self.costs = ClueCosts(self.room, self.cost)
-        self.decision_note = ""
+        self._clue_status = self.decision_note = ""
         self.known = {}
         self.group_facts = {}
         self.revealed_ids = set()
@@ -262,6 +281,9 @@ class Match:
         self.queue_phase = "idle"
         self.match_requests = 0
         self.logged = set()
+        self._last_snapshot_token = None
+        self.snapshot_ready = False
+        self._refresh_snapshot = refresh_snapshot
         self.stage = None
         self.status = "等待拍卖大厅" if auto_match else "等待识别 1P 角色和场次"
 
@@ -507,6 +529,7 @@ class Match:
         return Action("关闭撞价提示", *ACK_POINT)
 
     def observe(self, frame):
+        self.snapshot_ready = False
         self.decision_note = ""
         self.rush = None
         if self.done:
@@ -666,11 +689,19 @@ class Match:
                 result = None
             self._screen_input, self._screen_result = raw, result
         result = self._screen_result
+        if self.turn != 5:
+            accepted = {(r["id"], r.get("cost")) for r in (result or {}).get("ranking", [])
+                        if _positive(r)}
+            if result and not result.get("warnings") and (action.clue, action.cost) in accepted:
+                return action
+            # A provisional budget fallback or retry message should never
+            # advertise a card that failed independent verification.
+            self.status, self.decision_note = self._clue_status, ""
         if not result:
             return self._note("当前盘面无法独立核实估价，暂停付款")
         if self.turn == 5:
             result = final_policy(result, self.low_sample_bid)
-        if result.get("warnings") and not selected_quantile(result):
+        if result.get("warnings") and (self.turn != 5 or not selected_quantile(result)):
             return self._note("当前盘面独立估价有警告，暂停付款")
         if self.turn == 5:
             cap = result["bid_cap"]
@@ -678,11 +709,22 @@ class Match:
                 self._note(f"按当前盘面复核，自动出价最多 {cap:,}")
                 # Recheck the four-tick reserve as well as the fixed price.
                 return self.final_bid(frame, screen_cap=cap)
-        elif not any(r["id"] == action.clue and r.get("cost") == action.cost
-                     and not r.get("redundant") and not r.get("reason") and r["score"] > 0
-                     for r in result.get("ranking", [])):
-            return self._note("当前盘面未独立确认该线索为正分且不重复，暂停付款")
-        return action
+            return action
+
+        # Use the augmented order, with the unaugmented board as an independent
+        # veto for each exact quote. A retry can only target the original card.
+        if action.purchase_retry:
+            return self._note("原卡未通过当前盘面复核，不补购或换卡")
+        common = [r for r in self.result["ranking"]
+                  if _positive(r) and (r["id"], r.get("cost")) in accepted]
+        if not common:
+            return self._note("当前盘面未独立确认正分非重复线索，暂停付款")
+        # Reuse only the offer checks. Never reprocess a frame, record a
+        # second snapshot or bypass the public auction's previous-bid lock.
+        other = self._clue_action(frame, _available_offers(frame), dict(self.result, ranking=common))
+        if other and (other.clue, other.cost) in accepted:
+            self._note(f"{action.slot} 号未通过当前盘面复核，改选两次均为正分的 {other.slot} 号")
+            return other
 
     def _estimate(self, state):
         if state.get("item_memory") or state.get("likely_complete_cats"):
@@ -734,10 +776,7 @@ class Match:
                         complete_grades.append(q)
         complete = self.skill.observe(frame, self.items, self.partial)
         likely = self.skill.soft_categories(frame, self.turn, self.items, self.partial, fresh, complete)
-        offers = [o for o in frame.get("offers", [])
-                  if o.get("id")
-                  and not any(o.get(k) for k in ("locked", "obtained", "won", "closing"))
-                  and o.get("who") != 1 and o.get("cost") is not None]
+        offers = _available_offers(frame)
         state = {"room": self.room, "agent": AGENT, "round": self.turn,
                  "items": self.items, "known": self.known.copy(), "spent": self.spent,
                  "complete_cats": complete, "partial": self.partial,
@@ -839,9 +878,18 @@ class Match:
         # second. A changed offer, bid, quota, item, stat or receipt still counts.
         token = json.dumps([state, self.fingerprint(extra), self.result.get("warnings", [])],
                            sort_keys=True, ensure_ascii=False)
-        if token not in self.logged:
-            self.logged.add(token)
-            self.record(self.match_id, state, self.result, source="screen", event="snapshot", **extra)
+        if token != self._last_snapshot_token:
+            # A previous quote or stage can return. Keep the archive unique
+            # while restoring the latest verified view on the live panel.
+            if token not in self.logged:
+                self.logged.add(token)
+                self.record(self.match_id, state, self.result, source="screen", event="snapshot", **extra)
+            elif self._refresh_snapshot:
+                self._refresh_snapshot(self.match_id, state, self.result, **extra)
+            self._last_snapshot_token = token
+        # The live panel may display this observation even if the archive
+        # already contains it. No unverified frame can re-arm a suggestion.
+        self.snapshot_ready = True
         if self.items or self.known or groups:
             self.saved = (state, self.result, stage)
         personal = stage == "线索购买"
@@ -873,12 +921,18 @@ class Match:
             return self.final_bid(frame)
         if stage not in ("线索购买", "线索拍卖"):
             return
+        self._clue_status = self.status
+        return self._clue_action(frame, offers, self.result)
+
+    def _clue_action(self, frame, offers, result):
+        personal = frame["stage"] == "线索购买"
+        total = frame.get("spent")
         if not personal and self.public is not None:
             if total is None:
                 if self.costs.screen_total is None or not self.costs.receipts:
                     return self._note("累计投入未读到，等待核实线索回执")
                 self._note("累计投入未读到，按已核实回执、单张上限和当前余额核验")
-            choice = self.public.choose(frame,self.result,self.turn, receipts=self.costs.receipts)
+            choice = self.public.choose(frame,result,self.turn, receipts=self.costs.receipts)
             if self.public.note:
                 self._note(self.public.note)
             if choice:
@@ -889,8 +943,7 @@ class Match:
                     self._note("本轮已领先或拍得，停止加价")
                 elif not any(o.get("quote_verified") for o in frame.get("offers",[])):
                     self._note("等待核实可竞价线索及下一口价格")
-                elif not any(i.get("score",0)>0 and not i.get("redundant")
-                             for i in self.result.get("ranking",[])):
+                elif not any(_positive(i) for i in result.get("ranking", [])):
                     self._note("公共线索没有正分非重复选项")
                 else:
                     self._note(f"暂无符合收益和单张上限 {self.public.cap:,} 的竞价")
@@ -913,29 +966,29 @@ class Match:
             budget = min(self.clue_budget-used, frame["wallet"])
         else:
             budget = frame["wallet"]  # manual public suggestion only
-        ranking = {row["id"]: row for row in self.result["ranking"]}
+        ranking = {row["id"]: row for row in result["ranking"]}
         choices = []
         enabled = []
         for o in offers:
             slot, price = o.get("slot"), o.get("cost")
-            if slot not in (1, 2, 3) or not 0 < price <= budget or o["id"] not in ranking:
+            if (slot not in (1, 2, 3) or type(price) is not int or not 0 < price <= budget
+                    or o["id"] not in ranking
+                    or sum(card.get("id") == o["id"] for card in frame["offers"]) != 1):
                 continue
             if personal and price != self.cost:
                 continue
-            if not personal and not o.get("bid_enabled"):
+            if not personal and (not o.get("bid_enabled") or o.get("quote_verified") is False):
                 continue
             row = ranking[o["id"]]
-            if row.get("redundant"):
+            if not _positive(row) or row.get("cost") != price:
                 continue
-            net = row["score"] + row["cost"] - price
-            if net > 0:
-                choice = (net, slot, price, o["id"])
-                choices.append(choice)
-                if (personal and o.get("buy_enabled") and o.get("remaining_purchases") == 1
-                        and o.get("purchase_limit", 1) == 1):
-                    enabled.append(choice)
+            choice = (row["score"], slot, price, o["id"])
+            choices.append(choice)
+            if (personal and o.get("buy_enabled") and o.get("remaining_purchases") == 1
+                    and o.get("purchase_limit", 1) == 1):
+                enabled.append(choice)
         if choices:
-            pick = max(choices)
+            pick = min(choices, key=_choice_order)
             if retry:
                 pick = next((c for c in enabled if (c[1], c[3]) == retry), None)
                 if not pick:
@@ -945,7 +998,7 @@ class Match:
                 target = pick[1], pick[3]
                 if not enabled or not self.costs.alternative_ready(target, frame["shop_seconds"]):
                     return self._note("等待核实购买按钮和剩余次数")
-                pick = max(enabled)
+                pick = min(enabled, key=_choice_order)
                 self._note(f"{target[0]} 号购买按钮未核实，改选正分的 {pick[1]} 号")
             _, slot, price, clue = pick
             return Action("购买" if personal else "竞价建议（手动）", 1128,

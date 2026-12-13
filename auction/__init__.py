@@ -30,6 +30,7 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
         from .beta import Beta
         beta = Beta.load(room, state["agent"])
     parts = {} if beta is not None else None
+    scoring = {} if state.get('options') else None
     prepare(e)
     e.deductions.extend(describe(e,whole=True))
     warnings = []
@@ -42,14 +43,15 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
     else:
         first = None
         try:
-            first = sample(e,room,np.random.default_rng(seed),samples,parts=parts)
+            first = sample(e,room,np.random.default_rng(seed),samples,parts=parts,scoring=scoring)
         except Miss:
             pass
         if first is not None and first[2] >= 40:
             board,y,eff = first
         else:
             try:
-                board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3,guide=True,parts=parts)
+                board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3,
+                                     guide=True,parts=parts,scoring=scoring)
             except Miss:
                 if first is not None:
                     board,y,eff = first
@@ -57,7 +59,7 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
                     # Never authorize a payment from a relaxed likelihood.
                     warnings.append('未采到符合单件线索的组合，放宽单件条件仅供参考，请复核线索')
                     board,y,eff = sample(e,room,np.random.default_rng(seed+1),samples*3,
-                                         guide=True,parts=parts,legacy_witness=True)
+                                         guide=True,parts=parts,scoring=scoring,legacy_witness=True)
         mode = '均价反推' if e.targets or '全箱' in e.domains else '约束采样'
         varied = np.ptp(y) > 0
         if eff < 40 or not varied:
@@ -72,13 +74,13 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
         if not stats['feasible']:
             warnings.append('采样未找到可验证的整盘组合，请复核位置及线索')
             cap = 0
-    result = dict(engine='math-v3.4',deductions=e.deductions,packing=e.packing,layout=e.layout,
+    result = dict(engine='math-v3.5',deductions=e.deductions,packing=e.packing,layout=e.layout,
                   mean=round(float(y.mean())),median=median,low=low,p25=safe,p37_5=middle,high=high,
                   normal_bid=DEFAULT_NORMAL_BID,
                   bid_cap=cap,mode=mode,ai=None,warnings=warnings,
                   effective_samples=None if eff is None else round(eff),
                   candidates=sorted((e.targets or e.domains.get('全箱',{})).values()),
-                  ranking=rank(state,e,board,y,room))
+                  ranking=rank(state,e,board,y,room,scoring=scoring))
     if low_sample_final and warnings == [SAMPLE_WARNING]:
         # The quote policy belongs to the live match. A standalone prediction
         # still pauses by default, and a collapsed sample never offers a quote.

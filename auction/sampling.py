@@ -1,6 +1,6 @@
 """Conditional catalogue sampling with exact arithmetic and soft aggregate evidence."""
 import numpy as np
-from .catalog import A, Q, V, PAD, MASK, GRADES, CATS, prior
+from .catalog import A, Q, V, PAD, MASK, GRADES, CATS, GROUPS, prior
 from . import red, packing, extremes, price_support, witness
 from .z_preview import weight_preview
 
@@ -239,7 +239,7 @@ def _weight_skill(e, board, w):
             e.deductions.append(note)
 
 
-def _score(e,board,w, *, hidden_value=None, plans=(), legacy_witness=False):
+def _score(e,board,w, *, hidden_value=None, plans=(), legacy_witness=False, subtotals=None):
     """Apply the same evidence to a bounded slice, updating its log weights."""
     k,n = e.known,len(board)
     e.grid.weight(board,w)
@@ -325,7 +325,7 @@ def _score(e,board,w, *, hidden_value=None, plans=(), legacy_witness=False):
             w -= np.minimum(12,2*((area>0).sum(1)-wanted)**2)
         y = tgt
     y = np.clip(y,e.floor,e.ceiling)
-    if hidden_value is not None:
+    if hidden_value is not None or subtotals:
         # The prefix is exactly the solid outlines. Split *after* fitting
         # overlapping group totals. Respect known prices when a whole-box
         # target subsequently corrects the sum.
@@ -334,14 +334,23 @@ def _score(e,board,w, *, hidden_value=None, plans=(), legacy_witness=False):
         n = len(e.state.get("items", ()))
         fixed = (money * locked).sum(1)
         variable = np.maximum(money.sum(1) - fixed, 0)
-        free_hidden = (money[:, n:] * ~locked[:, n:]).sum(1)
-        share = np.divide(free_hidden, variable, out=np.zeros_like(variable), where=variable > 0)
-        hidden_value[:] = ((money[:, n:] * locked[:, n:]).sum(1)
-                           + np.maximum(y-fixed, 0) * share)
+        if hidden_value is not None:
+            free_hidden = (money[:, n:] * ~locked[:, n:]).sum(1)
+            share = np.divide(free_hidden, variable, out=np.zeros_like(variable), where=variable > 0)
+            hidden_value[:] = ((money[:, n:] * locked[:, n:]).sum(1)
+                               + np.maximum(y-fixed, 0) * share)
+        # Retain only subtotals actually needed for an offered numerical
+        # card. Never export or treat fitted prices as item identities.
+        if subtotals:
+            factor = np.divide(np.maximum(y-fixed, 0), variable,
+                               out=np.zeros_like(variable), where=variable > 0)
+            adjusted = money * np.where(locked, 1., factor[:,None])
+            for scope, out in subtotals.items():
+                out[:] = (adjusted * MASK[scope][board]).sum(1)
     return cells,y
 
 
-def sample(e, room, rng, size=4096, *, guide=False, parts=None, legacy_witness=False):
+def sample(e, room, rng, size=4096, *, guide=False, parts=None, legacy_witness=False, scoring=None):
     plans = () if legacy_witness else witness.forced(e)
     board,w = _draw_boards(e,room,rng,size,guide=guide,plans=plans)
     # Keep the draw order, packing pass and resampling global. Intermediate
@@ -349,9 +358,16 @@ def sample(e, room, rng, size=4096, *, guide=False, parts=None, legacy_witness=F
     cells = np.empty(len(board),dtype=np.int64)
     y = np.empty(len(board),dtype=float)
     hidden = np.empty_like(y) if parts is not None else None
+    totals = {}
+    if scoring is not None:
+        for key in e.state['options']:
+            scope, metric = GROUPS.get(int(key), (None,None))
+            if metric in ('avg','total') and scope not in totals:
+                totals[scope] = np.empty_like(y)
     for offset in range(0,len(board),SCORE_BATCH):
         part = slice(offset,offset+SCORE_BATCH)
         cells[part],y[part] = _score(e,board[part],w[part],plans=plans,legacy_witness=legacy_witness,
+                                    subtotals={s:arr[part] for s,arr in totals.items()},
                                     hidden_value=None if hidden is None else hidden[part])
     if not np.isfinite(w).any():
         raise witness.Miss('没有采到符合最高品质或最大占格单件线索的组合')
@@ -365,4 +381,7 @@ def sample(e, room, rng, size=4096, *, guide=False, parts=None, legacy_witness=F
     select = draw(rng,weights,size)
     if parts is not None:
         parts["hidden_value"] = hidden[select]
+    if scoring is not None:
+        # A repeatedly selected source must contribute only once to support.
+        scoring.update(source=select, subtotals={s:arr[select] for s,arr in totals.items()})
     return board[select], y[select], effective

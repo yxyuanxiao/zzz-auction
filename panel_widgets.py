@@ -1,9 +1,9 @@
 """Small Qt controls shared by the live view, replay and preferences."""
 from PySide6.QtCore import Qt, QRectF, QSize, QPointF
-from PySide6.QtGui import QIcon, QPainter, QColor, QFont, QPen, QPixmap
+from PySide6.QtGui import QIcon, QPainter, QColor, QFont, QPen, QPixmap, QTextLayout, QTextOption
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea,
-                               QVBoxLayout, QWidget)
+                               QSizePolicy, QVBoxLayout, QWidget)
 
 LIGHT = dict(bg="#f0f3f8", paper="#ffffff", field="#f6f8fc", line="#dde4ef", ink="#18253c",
              muted="#63738c", accent="#a36505", tint="#fff4d9", gold="#e3a329",
@@ -136,6 +136,65 @@ def label(text, color, size=13, bold=False, *, wrap=False, fill=None):
     return w
 
 
+class LiveLabel(QLabel):
+    """A fixed number of lines. Changing a quote must not resize adjacent rows."""
+    def __init__(self, ui, *, size=13, bold=False, lines=1, color="ink", align=Qt.AlignLeft,
+                 elide=Qt.ElideRight):
+        super().__init__()
+        self._colors = ui.c
+        self._css = f"font-size:{size}px;font-weight:{700 if bold else 400};"
+        self._lines = lines
+        self._elide = elide
+        self._tone = None
+        self.setTextFormat(Qt.PlainText)
+        self.setAlignment(align | Qt.AlignVCenter)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.set_value("", color)
+        self.ensurePolished()
+        self.setFixedHeight(max(size+5, self.fontMetrics().lineSpacing()+1)*lines)
+
+    def set_value(self, text, color=None, tooltip=None):
+        if color and color != self._tone:
+            self._tone = color
+            self.setStyleSheet(self._css + f"color:{self._colors[color]};")
+        full = str(text)
+        tip = full if tooltip is None else tooltip
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
+        if self.text() != full:
+            self.setText(full)
+
+    def paintEvent(self, event):
+        # Keep the complete label available to accessibility tools. Elide
+        # only at paint time so resizing never triggers another layout pass.
+        width = self.contentsRect().width()
+        text = self.text().replace("\n", " ")
+        fm = self.fontMetrics()
+        if text == self.text() and fm.horizontalAdvance(text) <= width:
+            return super().paintEvent(event)
+        if width > 0:
+            lines = []
+            if self._lines > 1:
+                layout = QTextLayout(text, self.font())
+                option = QTextOption()
+                option.setWrapMode(QTextOption.WrapAtWordBoundaryOrAnywhere)
+                layout.setTextOption(option)
+                layout.beginLayout()
+                for _ in range(self._lines-1):
+                    part = layout.createLine()
+                    if not part.isValid():
+                        break
+                    part.setLineWidth(width)
+                    lines.append(text[:part.textLength()].rstrip())
+                    text = text[part.textLength():]
+                layout.endLayout()
+            text = "\n".join([*lines, fm.elidedText(text, self._elide, width)])
+        painter = QPainter(self)
+        painter.setPen(QColor(self._colors[self._tone]))
+        painter.drawText(self.contentsRect(), self.alignment(), text)
+        painter.end()
+
+
 def button(text, slot, name="", glyph=None, color=None):
     w = QPushButton(text)
     w.setObjectName(name)
@@ -147,15 +206,13 @@ def button(text, slot, name="", glyph=None, color=None):
     return w
 
 
-class Page(QScrollArea):
+class CardGroup(QFrame):
     def __init__(self):
         super().__init__()
-        self.setWidgetResizable(True)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.body, self.stack = box(gap=10)
-        self.stack.setContentsMargins(12, 11, 9, 12)
+        self.stack = QVBoxLayout(self)
+        self.stack.setContentsMargins(0, 0, 0, 0)
+        self.stack.setSpacing(10)
         self.stack.setAlignment(Qt.AlignTop)
-        self.setWidget(self.body)
 
     def card(self, title="", tail=None):
         w, stack = box("card", 14, 9)
@@ -168,6 +225,20 @@ class Page(QScrollArea):
                 header.addWidget(tail)
             stack.addLayout(header)
         return stack
+
+
+class Page(QScrollArea):
+    def __init__(self):
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.body = CardGroup()
+        self.stack = self.body.stack
+        self.stack.setContentsMargins(12, 11, 9, 12)
+        self.setWidget(self.body)
+
+    def card(self, title="", tail=None):
+        return self.body.card(title, tail)
 
 
 class Toggle(QPushButton):

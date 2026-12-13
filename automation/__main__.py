@@ -158,12 +158,18 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
     if play and binding is not None:
         raise ValueError('自动操作必须使用前台校验')
     previous = None
-    last_rush = None
-    def show_rush(data):
-        # Unlike archived snapshots this signal also clears on transitions
-        # and restores a previously seen frame after a temporary obstruction.
-        nonlocal last_rush
-        if monitor and monitor.emit and data != last_rush:
+    last_rush, last_ready = None, False
+    def show_live(ready=False):
+        # A changed price can invalidate the last suggestion without a new
+        # stage or an archive row. Tell the UI as soon as it needs a recheck.
+        nonlocal last_rush, last_ready
+        if not monitor or not monitor.emit:
+            return
+        if ready != last_ready:
+            monitor.emit("ready", ready)
+            last_ready = ready
+        data = match.rush if ready else None
+        if data != last_rush:
             monitor.emit("rush", data)
             last_rush = data
 
@@ -181,7 +187,7 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
             break
         current = binding.target() if binding else desk.foreground()
         if not current or (window and current != window):
-            show_rush(None)
+            show_live()
         if window and current != window:
             if binding and not current and binding.reconnect(window):
                 reader.reset_match()
@@ -213,11 +219,11 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
         window = current
         frame = (binding or desk).capture(window,reader)
         if isinstance(frame, ForegroundChange):
-            show_rush(None)
+            show_live()
             window = _recover_startup(desk, window, frame.current, reader, match, play, monitor)
             continue
         if frame is None:
-            show_rush(None)
+            show_live()
             match.last_rush_button = None
             note = (binding or desk).note
             if note:
@@ -239,7 +245,8 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
             elif phase == "线索拍卖" and match.public:
                 poll = .06
         action = match.observe(frame)
-        show_rush(match.rush)
+        restored = match.snapshot_ready and not last_ready
+        show_live(match.snapshot_ready)
         if play and monitor and match.decision_note:
             token = (match.turn, match.stage, match.decision_note)
             if token not in reported:
@@ -293,12 +300,12 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
         elif play and not match.started and not match.done:
             stage = frame.get("stage") or "等待拍卖界面"
             display = f"已锁定游戏前台 · {stage} · {display}"
+        if monitor and monitor.emit and (restored or previous != display):
+            advice = (match.decision_note, _action_text(action, match.result) if action else "")
+            monitor.emit("advice", " · ".join(filter(None, advice)))
         if previous != display:
             if play and monitor and not match.started and not match.done:
                 monitor.trace("入局核验", match.status)
-            if monitor and monitor.emit:
-                advice = (match.decision_note, _action_text(action, match.result) if action else "")
-                monitor.emit("advice", " · ".join(filter(None, advice)))
             _log(monitor, display)
             previous = display
         if not (action and action.automatable and play):
@@ -308,7 +315,7 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
         read_at = time.monotonic()
         fresh = desk.capture(window, reader)
         if isinstance(fresh, ForegroundChange):
-            show_rush(None)
+            show_live()
             window = _recover_startup(desk, window, fresh.current, reader, match, play, monitor)
             continue
         if fresh is None or match.fingerprint(fresh) != match.fingerprint(frame):
@@ -317,7 +324,7 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                 # Keep the changed price as read one. It cannot authorize a
                 # click without another matching read and a new recheck.
                 match.observe(fresh)
-            show_rush(None)
+            show_live()
             if fresh and fresh.get("stage") == "抢拍公示":
                 match.rush_closed = "notice"
             if fresh is None and monitor:
@@ -331,10 +338,11 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                     reported.add(token)
             continue
         rechecked = match.observe(fresh)
-        show_rush(match.rush)
+        show_live(match.snapshot_ready and rechecked == action)
         if rechecked != action:
             continue
         if not desk.click(window, action, read_at):
+            show_live()
             note = getattr(desk, "note", "")
             if monitor and isinstance(note,str) and note:
                 monitor.trace("点击取消",action.name+" · "+note)
@@ -367,7 +375,7 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                     detail += " · " + match.public.note
             monitor.trace('已尝试点击', detail)
         match.acknowledge(action)
-        show_rush(None)
+        show_live()
         match.last_key = None
         if action.name in (*ADJUSTMENTS, "关闭撞价提示"):
             desk.abort.wait(.02)
@@ -580,6 +588,18 @@ def _publish(writer, emit):
     return send
 
 
+def _panel_refresh(play, emit):
+    """Rebuild the whitelisted view without appending a duplicate training event."""
+    from auction.collection import Collector
+    volatile = Collector(play=play, persist=False)
+
+    def send(*args, **kwargs):
+        row = volatile(*args, **kwargs)
+        row.pop("seq")  # A UI-only revisit has no new archive sequence number.
+        emit("row", row)
+    return send
+
+
 def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=None):
     recording = getattr(args, "record", True)
     auto_match = args.play and getattr(args,"auto_match",False)
@@ -681,7 +701,8 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
                           public_stop_seconds=public_stop,
                           normal_bid=normal_bid, low_sample_bid=low_sample_bid, play=args.play, beta=beta,
                           final_bid_mode=final_mode, minimum_bid_seconds=minimum_seconds,
-                          final_stop_seconds=stop_seconds)
+                          final_stop_seconds=stop_seconds,
+                          refresh_snapshot=_panel_refresh(args.play, emit) if emit else None)
             try:
                 progress = str(index+1) if continuous else f"{index+1}/{args.games}"
                 if emit:
