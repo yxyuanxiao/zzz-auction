@@ -4,7 +4,7 @@
 
 **首次启动默认手动操作，开启本机采集。** 点击「开始读屏」才会读取游戏窗口。只想看建议、不保存对局时，在「设置」关闭「数据采集」。主估价使用数学模型 `math-v3.5`，读屏和数学估价无需训练。[四项 AI 预测 Beta](#四项-ai-预测-beta) 在本机运行，个人模型需用自己的已结算对局生成。
 
-[快速安装](#安装并运行示例) · [手动读屏](#手动打局与读屏) · [手填估价](#手填线索与命令行) · [自动操作](#自动匹配与连局) · [估价方法](#数学估价怎么读) · [本机数据](#本机记录与隐私)
+[快速安装](#安装并运行示例) · [Windows 便携版](#构建-windows-便携版) · [手动读屏](#手动打局与读屏) · [手填估价](#手填线索与命令行) · [自动操作](#自动匹配与连局) · [估价方法](#数学估价怎么读) · [本机数据](#本机记录与隐私)
 
 ## 安装并运行示例
 
@@ -55,6 +55,22 @@ $python = ".\.venv\Scripts\python.exe"
 | 设置 | 选择场次、局数、采集方式、付款上限和低样本终拍策略 |
 
 窗口顶部可切换置顶、深浅主题和精简模式，也可查看本次运行日志。有效设置保存在 `local/panel_settings.json`，下次打开会恢复选项，仍需手动点开始。
+
+## 构建 Windows 便携版
+
+按上面的源码步骤准备 64 位 Python、依赖和 `references/`。在项目根目录构建并验证单文件 EXE。
+
+```powershell
+$python = ".\.venv\Scripts\python.exe"
+& $python -m pip install PyInstaller==6.22.3
+& $python -X utf8 build_portable.py
+$check = Start-Process -FilePath ".\dist\zzz-auction.exe" -ArgumentList "--check-bundle" -Wait -PassThru
+if ($check.ExitCode -ne 0) { throw "便携版自检失败，退出码 $($check.ExitCode)" }
+```
+
+双击 `dist/zzz-auction.exe` 即可启动。EXE 已内置 Python、桌面依赖、图鉴、OCR 模型及估价参考数据，首次运行不需要联网。设置和对局记录依旧保存在 EXE 同目录的 `local/`，请把 EXE 放在可写目录。
+
+这个构建用于本地运行。公开分发前，先确认内嵌的第三方文件允许你重新分发，并随发行包提供适用的许可证及署名，详见[数据来源与许可](#数据来源与许可)和 [Qt LGPL 分发说明](https://www.qt.io/development/open-source-lgpl-obligations)。然后从准备发布的源码提交构建，在 GitHub 仓库的 **Releases → Draft a new release** 选中对应提交的版本标签并上传 EXE。GitHub 会为标签自动生成源码压缩包。
 
 对局中，估价、终拍报价和三个线索位置会原地更新。读数变化时，助手立即撤回未经核实的操作建议。标有「上次」的数值仅供回看，等复核完成再参考最新建议。长提示可悬停查看全文。滚动查看棋盘或展开排布示例时，报价刷新不会让页面跳回顶部。
 

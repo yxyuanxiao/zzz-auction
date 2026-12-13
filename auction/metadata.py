@@ -1,9 +1,9 @@
 """Shared catalogue information for the viewer, without loading numeric libraries."""
 import json
-from pathlib import Path
+from app_paths import APP_ROOT as ROOT
+from app_paths import BUNDLE_ROOT
 
-ROOT = Path(__file__).resolve().parents[1]
-REF = ROOT / 'references'
+REF = BUNDLE_ROOT / 'references'
 LOG = ROOT / 'local' / 'matches.jsonl'
 CATALOG = REF / 'auction-price-solver/auction-data-3.4.json'
 if not CATALOG.is_file():

@@ -2,6 +2,18 @@
 import sys
 
 
+if __name__ == "__main__" and "--check-bundle" in sys.argv and getattr(sys, "frozen", False):
+    import json
+    from app_paths import BUNDLE_ROOT
+    from auction import predict
+    from automation.vision import load_reader
+    from windows_capture import WindowsCapture
+
+    load_reader()
+    predict(json.loads((BUNDLE_ROOT / "examples/round.json").read_bytes()), samples=512)
+    sys.exit(0)
+
+
 if __name__ == "__main__" and "--manual" not in sys.argv:
     try:
         from assistant_ui import main
@@ -10,8 +22,9 @@ if __name__ == "__main__" and "--manual" not in sys.argv:
         if sys.stderr is not None:
             raise
         import ctypes
-        ctypes.windll.user32.MessageBoxW(
-            0, f"启动失败。{exc}\n请检查虚拟环境，安装 requirements.txt 并准备图鉴。", "拍卖助手", 16)
+        hint = ("请完整解压便携包后再运行。" if getattr(sys, "frozen", False)
+                else "请检查虚拟环境，安装 requirements.txt 并准备图鉴。")
+        ctypes.windll.user32.MessageBoxW(0, f"启动失败。{exc}\n{hint}", "拍卖助手", 16)
         sys.exit(1)
     sys.exit()
 

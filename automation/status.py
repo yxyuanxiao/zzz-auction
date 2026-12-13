@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import time
 
+from app_paths import APP_ROOT
+
 
 def _stop_reason(reason):
     # The role name can be an unverified string from the screen reader.
@@ -41,7 +43,7 @@ class Monitor:
         self.emit = None
         self.last_display = None
         self.capture_warning = ''
-        self.path = path or Path(__file__).resolve().parents[1]/'local'/'collector_status.json'
+        self.path = path or APP_ROOT/'local'/'collector_status.json'
         self.last = None
         self.updated = 0.
         self.reason = '采集结束'

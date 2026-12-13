@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 
 import numpy as np
 
+from app_paths import BUNDLE_ROOT
 from .catalog import AGENTS, CATS, DATA, GRADES, GROUPS, ROOMS, ROOT, normalize_cat
 from .geometry import tile
 from .receipts import receipt_issue
@@ -294,7 +295,7 @@ def estimate(state, result, path=None, *, cross_stage=False):
             if not path.exists() and _profile(state)==('叶瞬光',100000) and state.get('round')==5:
                 path = ROOT / 'reports' / 'replay-model.json'
                 if not path.exists():
-                    path = ROOT / 'reports' / 'v1' / 'replay-model.json'
+                    path = BUNDLE_ROOT / 'reports' / 'v1' / 'replay-model.json'
         path = Path(path)
         if path.stat().st_size > 512_000:
             return None

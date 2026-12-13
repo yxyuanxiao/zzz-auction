@@ -6,6 +6,7 @@ import re
 import sys
 from pathlib import Path
 
+from app_paths import BUNDLE_ROOT
 from .bid_rejection import rejection_state
 from .extremes import extreme_receipt
 from .large_raise import large_raise_enabled
@@ -13,7 +14,7 @@ from .minimum_button import minimum_available
 from .rush_button import rush_available
 from .z_preview import mark_z_preview
 
-ROOT = Path(__file__).resolve().parents[1] / "references" / "auction-price-solver"
+ROOT = BUNDLE_ROOT / "references" / "auction-price-solver"
 # Pin only the parts of the external reader used below. Do not run its launcher.
 HASHES = {
     "auction-data-3.4.json": "ad53852f2cca334bf37338c036ff4feb18ae8447b063573729fa5c4e1c535816",
@@ -160,13 +161,17 @@ def _red_final_seconds(im, reader):
     return None
 
 
-def load_reader():
+def verify_assets():
     for name, expected in HASHES.items():
         data = (ROOT / name).read_bytes()
         if name.endswith((".py", ".json")):
             data = data.replace(b"\r\n", b"\n")
         if hashlib.sha256(data).hexdigest() != expected:
             raise RuntimeError(f"视觉库版本不匹配（{name}），需要 Nerou2 的 06f729c。")
+
+
+def load_reader():
+    verify_assets()
     # The external modules import their siblings by top-level name.
     old = sys.dont_write_bytecode
     sys.dont_write_bytecode = True

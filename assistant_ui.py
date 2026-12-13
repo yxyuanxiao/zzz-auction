@@ -2,6 +2,7 @@
 from collections import deque
 from dataclasses import replace
 from datetime import datetime
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -431,10 +432,16 @@ class Assistant(QWidget, Views):
             self.notice = "手填估价窗口已打开。"
             self.footer()
             return
-        exe = Path(sys.executable).with_name("pythonw.exe")
+        env = None
+        if getattr(sys, "frozen", False):
+            command = [sys.executable, "--manual"]
+            env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")
+        else:
+            exe = Path(sys.executable).with_name("pythonw.exe")
+            command = [str(exe if exe.exists() else sys.executable),
+                       "-X", "utf8", str(Path(__file__).with_name("panel.py")), "--manual"]
         try:
-            self.manual_process = subprocess.Popen([str(exe if exe.exists() else sys.executable),
-                                                   "-X", "utf8", str(Path(__file__).with_name("panel.py")), "--manual"])
+            self.manual_process = subprocess.Popen(command, env=env)
         except OSError as exc:
             self.notice = f"无法打开手填工具。{exc}"
             self.footer()
