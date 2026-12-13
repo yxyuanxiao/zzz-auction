@@ -4,10 +4,13 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QComboBox, QLabel
 
 from auction.boards import load_crop
-from auction.bidding import next_quote, selected_quantile
+from auction.dividends import received
+from auction.bidding import DEFAULT_NORMAL_BID, NORMAL_BID_FIELDS, NORMAL_BIDS, next_quote, selected_quantile
 from auction.metadata import CLUES
+from auction.receipts import verified_bid
+from auction.rush import VERDICTS
 from panel_board import Board
-from panel_history import summarize
+from panel_history import calibrated_interval, calibration_note, summarize
 from panel_widgets import Chart, Page, box, button, label, line, row
 
 
@@ -17,10 +20,47 @@ def money(n, signed=False):
     return f"{n:+,.0f}" if signed else f"{n:,.0f}"
 
 
+def percent(n):
+    return f"{n:.0%}" if type(n) in (int, float) and 0 <= n <= 1 else "—"
+
+
 def outcome(end):
     if not end:
         return "未结算"
+    if end.get("receipt_issue"):
+        return "箱值未核实"
     return {True: "已中标", False: "未中标"}.get(end.get("won"), "已结算")
+
+
+def bid_summary(price):
+    return "本人最高确认出价  " + (money(price) if price else "未读到")
+
+
+def bid_mode_summary(settings):
+    stop = f"低于 {settings.final_stop_seconds} 秒停"
+    if settings.final_bid_mode == "minimum":
+        return f"优先最低出价  ·  剩余 {settings.minimum_bid_seconds} 秒起，{stop}"
+    return f"逐档加价  ·  {stop}"
+
+
+def public_bid_summary(settings):
+    if not settings.public_bid_cap:
+        return "关闭"
+    return f"{money(settings.public_bid_cap)} / 张  ·  低于 {settings.public_stop_seconds} 秒停"
+
+
+def bid_cap_label(result, low_quantile):
+    if low_quantile:
+        return f"低样本上限  ·  {low_quantile}"
+    # Older snapshots always used P25, regardless of today's preferences.
+    normal = result.get("normal_bid", DEFAULT_NORMAL_BID)
+    if result.get("warnings") or normal not in NORMAL_BIDS:
+        return "数学上限"
+    return f"数学上限  ·  {normal.upper()}"
+
+
+def issue_detail(end):
+    return end["receipt_issue"].removesuffix("，箱值未核实")
 
 
 def clue_name(key):
@@ -69,7 +109,10 @@ class Views:
         more = button("查看回放", lambda: self.review(game), glyph="right", color=self.c["muted"])
         stack = page.card(self.title("上局回顾"), more)
         stack.addLayout(row(self.tip(game["ts"][5:16].replace("T", "  ")), None,
-                            self.tip(outcome(end))))
+                            self.tip(outcome(end), "accent" if end.get("receipt_issue") else "muted")))
+        stack.addWidget(self.text(bid_summary(game.get("confirmed_bid")), bold=True))
+        if end.get("receipt_issue"):
+            stack.addWidget(self.tip(issue_detail(end), "accent"))
         stack.addLayout(self.metrics(
             ("拍前估价", money(last.get("median")), "最后一次估价"),
             ("实际箱值", money(end.get("actual")), "净收益  " + money(end.get("net"), True)), True))
@@ -90,9 +133,12 @@ class Views:
         page.stack.addLayout(self.metrics(
             ("累计净收益", money(p, True), f"有盈亏记录的 {stats['profit_count']} 局", self.profit_color(p)),
             ("中标率", f"{wins/n:.1%}" if n else "—", f"中标 {wins} 局 / 已知 {n} 局")))
+        unverified = sum(bool((g["settlement"] or {}).get("receipt_issue")) for g in self.matches)
+        unfinished = len(self.matches) - stats["finished"] - unverified
+        pending = f"未结算 {unfinished} 局" + (f" · 未核实 {unverified} 局" if unverified else "")
         page.stack.addLayout(self.metrics(
             ("拍前平均绝对误差", money(stats["mae"]), f"最后估价对箱值 · {stats['mae_count']} 局"),
-            ("已结算", f"{stats['finished']} 局", f"未结算 {len(self.matches)-stats['finished']} 局")))
+            ("已结算", f"{stats['finished']} 局", pending)))
         trend = stats["trend"]
         if trend:
             stack = page.card(self.title(f"近 {len(trend)} 局盈亏"), self.tip("万币  ·  绿盈红亏"))
@@ -110,6 +156,9 @@ class Views:
                                 button("回放", lambda g=game: self.review(g))))
             stack.addWidget(self.tip(f"拍前 {money(med)}     箱值 {money(end.get('actual'))}     "
                                      f"线索 {money(game['last']['state'].get('spent'))}"))
+            stack.addWidget(self.text(bid_summary(game.get("confirmed_bid"))))
+            if end.get("receipt_issue"):
+                stack.addWidget(self.tip(issue_detail(end), "accent"))
         return page
 
     def replay_page(self):
@@ -122,7 +171,9 @@ class Views:
                                   self.title(game["ts"][:16].replace("T", "  ")), None,
                                   self.badge("历史回放" if end else "未结算")))
         if end:
-            self.settlement(page, end, game["last"])
+            self.settlement(page, end, game["last"], game.get("confirmed_bids", ()))
+        elif game.get("confirmed_bid"):
+            page.stack.addWidget(self.text(bid_summary(game["confirmed_bid"])))
         stack = page.card(self.title("拍前估价变化"), self.tip("每轮最后估价  ·  万币"))
         stack.addWidget(Chart(timeline(snaps), self.c))
         selector = QComboBox()
@@ -133,29 +184,43 @@ class Views:
         selector.setFocusPolicy(Qt.ClickFocus)
         selector.activated.connect(self.change_frame)
         stack.addWidget(selector)
-        self.snapshot(page, snap, historic=True)
+        self.snapshot(page, snap, historic=True, rush=snap.get("rush"))
         if end:
             self.final_board(page, end)
         return page
 
-    def settlement(self, page, end, last):
+    def settlement(self, page, end, last, prices=()):
         value, profit = end.get("actual"), end.get("net")
         stack = page.card(self.title("本局结算"), self.badge(outcome(end), "blue", "sky"))
+        stack.addWidget(self.text(bid_summary(end.get("confirmed_bid")), bold=True))
+        if len(prices) > 1:
+            stack.addWidget(self.tip("已确认的本人报价  " + " · ".join(map(money, prices))))
+        if end.get("receipt_issue"):
+            stack.addWidget(self.tip(issue_detail(end) + "，未计入战绩统计。", "accent"))
+            return
         med = last["result"].get("median")
         diff = money(med-value, True) if med is not None and value else "—"
         stack.addLayout(self.metrics(
             ("实际箱值", money(value), f"估价偏差  {diff}"),
             ("我的净收益", money(profit, True), f"拍前估价  {money(med)}", self.profit_color(profit)), True))
+        gross = received(end)
+        if gross is not None:
+            cost = gross - profit
+            stack.addLayout(row(self.tip("落拍分红  " + money(gross)), None,
+                                self.tip("入场及局内花费  " + money(cost))))
 
     def final_board(self, page, end):
         b = end.get("settlement_board") or {}
         stack = page.card(self.title("结算棋盘"), self.tip("结算画面识别"))
+        suspect = bool(end.get("receipt_issue"))
+        if suspect:
+            stack.addWidget(self.tip("画面可能未展示完整，空白处表示未知。", "accent"))
         if b.get("items"):
             filled = b.get("occupied_cells", "—")
-            status = "轮廓完整" if b.get("status") == "complete" else "部分识别"
+            status = "轮廓完整" if not suspect and b.get("status") == "complete" else "部分识别"
             stack.addWidget(self.text(f"{status}   ·   占 {filled} 格   ·   已认出 {b.get('identified',0)} 件藏品",
                                       "muted"))
-            stack.addWidget(Board(b["items"], dark=self.settings.dark, grid=b.get("grid")))
+            stack.addWidget(Board(b["items"], dark=self.settings.dark, grid=None if suspect else b.get("grid")))
             for issue in b.get("issues", []):
                 stack.addWidget(self.tip(str(issue), "accent"))
         else:
@@ -176,21 +241,163 @@ class Views:
                 stack.addWidget(button("展开 / 收起结算原图", lambda: img.setVisible(img.isHidden())))
                 stack.addWidget(img)
 
-    def snapshot(self, page, snap, historic=False):
+    def beta_card(self, page, data, historic):
+        """Display recorded forecasts only. Never fit on the game under review."""
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), dict)
+                for k in ("hidden_count", "hidden_value", "opponent", "confidence")):
+            return
+        count, value = data["hidden_count"], data["hidden_value"]
+        rival, confidence = data["opponent"], data["confidence"]
+        title = "拍前 AI 预测" if historic else "AI 预测"
+        stack = page.card(self.title(title), self.badge("Beta  ·  仅供参考", "blue", "sky"))
+        stack.setSpacing(7)
+
+        def entry(name, note, figure, tooltip):
+            title = self.text(name, "ink", 13, wrap=False)
+            title.setFixedWidth(88)
+            note = self.tip(note)
+            num = self.text(figure, "blue" if figure != "—" else "muted", 15, True, False)
+            for widget in (title, note, num):
+                widget.setToolTip(tooltip)
+            stack.addLayout(row(title, (note, 1), num))
+
+        for name, head, unit in (("隐藏藏品数量", count, " 件"), ("隐藏价值", value, "")):
+            n = head.get("estimate")
+            note = head.get("reason", "数据不足")
+            tip = "实线轮廓外的藏品，虚线格不单独计件。" + note
+            if head.get("status") == "exact":
+                note = "已由线索确定"
+            elif n is not None:
+                note = ("数学 " + money(head.get("base")) + unit if head.get("support")
+                        else "仅数学，暂无模型")
+                tip += f"。模拟 P10 – P90  {money(head.get('low'))} – {money(head.get('high'))}{unit}"
+            entry(name, note, money(n) + unit if n is not None else "—", tip)
+        stack.addWidget(line())
+        pressure = rival.get("pressure")
+        rival_bid = rival.get("rival_bid")
+        opponent_note = (f"触及上限概率 {percent(pressure)}" if pressure is not None
+                         else "预估最高价" if rival_bid is not None else rival.get("reason", "数据不足"))
+        figure = money(rival_bid)
+        if rival_bid is None and rival.get("rival_floor"):
+            figure = "≥ " + money(rival["rival_floor"])
+        tip = ("对手最终最高报价均值及达到数学上限的概率。"
+               + str(rival.get("reason", "")) + f"。相似局有效样本约 {rival.get('support', 0)} 局。")
+        if rival.get("rate") is not None:
+            tip += ("本轮对手抢拍率 " if rival.get("scope") == "phase" else "本轮全场提前率 ") + percent(rival["rate"])
+        if rival.get("pass_dividend") is not None:
+            tip += (f"。若让对手拍走，按 P50 估算分红 {money(rival['pass_dividend'])}，"
+                    f"覆盖当前花费的概率 {percent(rival.get('pass_recovery'))}。")
+        entry("对手最高价预测", opponent_note, figure, tip)
+        if rival.get("last_round") and rival.get("pass_dividend") is not None:
+            stack.addWidget(self.tip(f"若放弃跟价，预计分红 {money(rival['pass_dividend'])}  ·  "
+                                     f"回本概率 {percent(rival.get('pass_recovery'))}"))
+        rate = confidence.get("rate")
+        note = "P50 误差 ≤ 20%" if rate is not None else confidence.get("reason", "数据不足")
+        entry("估价可信度", note, percent(rate),
+              "按同场次、角色和轮次估计，比较数学 P50 与实际箱值。"+str(confidence.get("reason", "")))
+        details = []
+        if count.get("support") or value.get("support"):
+            details.append(f"棋盘 {max(count.get('support', 0), value.get('support', 0))} 局")
+        if confidence.get("support"):
+            details.append(f"同轮 {confidence['support']} 局")
+        if rate is not None and type(confidence.get("error")) in (int, float):
+            details.append(f"典型误差 {confidence['error']:.0%}")
+        if details:
+            stack.addWidget(self.tip("  ·  ".join(details) + "。不参与出价。"))
+        if value.get("support"):
+            stack.addWidget(self.tip("整箱已含隐藏藏品，请勿重复相加。小样本优先看数学值。", "accent"))
+
+    def compact_beta(self, stack, data):
+        if not isinstance(data, dict):
+            return
+        count = money(data.get("hidden_count", {}).get("estimate"))
+        value = money(data.get("hidden_value", {}).get("estimate"))
+        rival = money(data.get("opponent", {}).get("rival_bid"))
+        rate = percent(data.get("confidence", {}).get("rate"))
+        stack.addWidget(self.text(f"AI Beta   隐藏 {count} 件  ·  {value}", "blue", 12, True))
+        stack.addWidget(self.tip(f"对手最高价 {rival}   ·   误差 ≤ 20% 的概率 {rate}"))
+
+    def rush_card(self, page, hint, historic):
+        def detail(text):
+            return self.text(text, "muted", 12, wrap=False)
+
+        decision = hint.get("decision")
+        title = "AI 抢拍回顾" if historic else "AI 抢拍建议"
+        verdict = VERDICTS.get(decision, "待核实")
+        color = ("good", "mild") if decision == "consider" else ("blue", "sky")
+        stack = page.card(self.title(title), self.badge(verdict, *color))
+        stack.setSpacing(7)
+        stack.addWidget(self.text(hint.get("reason", "")))
+        if hint.get("fee"):
+            right = ("抢后上限  " + money(hint["cap"]) if "cap" in hint
+                     else "仅供参考" if historic else "仅提示，不会自动抢拍")
+            stack.addLayout(row(detail("抢拍费  " + money(hint["fee"])), None, detail(right)))
+        if type(hint.get("rate")) in (int, float):
+            scope = "对手本轮抢拍率" if hint.get("scope") == "phase" else "全场本轮提前率"
+            stack.addLayout(row(detail(f"{scope}  {hint['rate']:.0%}"), None,
+                                detail("抢拍局对手均价  " + money(hint.get("rival_bid")))))
+            delta = hint.get("delta")
+            if "rush_dividend" in hint:
+                stack.addWidget(line())
+                stack.addLayout(self.metrics(
+                    ("抢拍预计净收益", money(hint.get("rush_net"), True),
+                     "含分红期望  " + money(hint["rush_dividend"]), self.profit_color(hint.get("rush_net"))),
+                    ("等待预计净收益", money(hint.get("wait_net"), True),
+                     "含分红期望  " + money(hint.get("wait_dividend")), self.profit_color(hint.get("wait_net"))), True))
+            stack.addLayout(row(detail("抢拍与等待的估计差额  ·  已扣费"), None,
+                                self.text(money(delta, True), bold=True, wrap=False)))
+            if (delta or 0) > 0 and hint.get("conservative_delta", 1) <= 0:
+                stack.addLayout(row(detail("按 P25 复算"), None,
+                                    self.text(money(hint["conservative_delta"], True), "bad", bold=True)))
+            if hint.get("break_even_bid"):
+                stack.addLayout(row(detail("抢拍后靠分红回本的概率"), None,
+                                    self.text(percent(hint.get("recovery_rate")), "blue", 13, True)))
+                stack.addWidget(self.tip(f"按 P50 估算，对手报到 {money(hint['break_even_bid'])} "
+                                         "可靠分红回本。门槛只计对手入场费。"))
+            if "one_tick_delta" in hint:
+                stack.addLayout(row(detail("假如落拍时对手多加一档"), None,
+                                    self.text("比等待 " + money(hint["one_tick_delta"], True), "blue", 13, True)))
+                if "response_threshold" in hint:
+                    stack.addWidget(self.tip(f"落拍时对手多加一档的比例需超过约 {percent(hint['response_threshold'])} "
+                                             "才有望回本并胜过等待。额外加价仅作试算。", "accent"))
+            stack.addWidget(self.tip("相似对局估算，无法保证收益。仅提示，不会自动抢拍。"))
+
+    def interval_lines(self, stack, result, *, compact=False):
+        if result.get("mode") == "算术锁价":
+            if compact:
+                stack.addWidget(self.tip("算术锁价"))
+            return
+        band = calibrated_interval(result)
+        if band:
+            title = f"实战校准 · {band['matches']:,} 局" if compact else "实战校准区间"
+            bounds = f"{money(band['low'])}  –  {money(band['high'])}"
+            stack.addLayout(row(self.tip(title, "blue"), None, self.text(bounds, "blue", bold=True, wrap=False)))
+        if not compact or all(result.get(k) is not None for k in ("low", "high")):
+            bounds = f"{money(result.get('low'))}  –  {money(result.get('high'))}"
+            stack.addLayout(row(self.tip("模拟 P10 – P90"), None, self.text(bounds, bold=not band, wrap=False)))
+        if band and not compact:
+            stack.addWidget(self.tip(calibration_note(band)))
+
+    def snapshot(self, page, snap, historic=False, rush=None):
         s, r = snap["state"], snap["result"]
         cap, warnings = r.get("bid_cap"), r.get("warnings") or []
         quantile = selected_quantile(r)
         paused = bool(warnings and not quantile)
         median = money(r.get("median"))
         cap_text = "暂停付款" if paused else "暂不出价" if cap == 0 else money(cap)
-        cap_hint = "已扣入场费和线索费"
-        cap_label = f"低样本上限  ·  {quantile}" if quantile else "数学出价上限"
+        cap_hint = "已扣入场费和局内投入"
+        cap_label = bid_cap_label(r, quantile)
         if not historic and self.settings.play and not paused:
             limit = self.settings.max_bid
             cap_hint = f"终拍另限 {money(limit)}" if limit else "自动终拍已关闭"
         band = "均值  " + money(r.get("mean"))
-        if all(isinstance(r.get(k), (float, int)) for k in ("low", "high")):
-            band = f"区间 {r['low']/10000:.1f} – {r['high']/10000:.1f} 万"
+        interval = calibrated_interval(r)
+        if r.get("mode") == "算术锁价":
+            band = "算术锁价"
+        elif all(isinstance(r.get(k), (float, int)) for k in ("low", "high")):
+            bounds = interval or r
+            name = "校准" if interval else "模拟"
+            band = f"{name} {bounds['low']/10000:.1f} – {bounds['high']/10000:.1f} 万"
         page.stack.addLayout(self.metrics(
             ("整箱估价  ·  P50", median, band),
             (cap_label, cap_text, cap_hint, "bad" if paused else "accent" if quantile else "good")))
@@ -201,13 +408,24 @@ class Views:
                     warning = f"有效样本约 {eff}，低于 40。估价区间可能偏窄，请核对线索。"
                 page.stack.addWidget(label(warning, self.c["accent" if quantile else "bad"], 13,
                                            True, wrap=True, fill=self.c["tint" if quantile else "warn"]))
+        self.beta_card(page, r.get("beta"), historic)
+        if isinstance(rush, dict):
+            self.rush_card(page, rush, historic)
         if snap.get("final"):
             f = snap["final"]
             stack = page.card(self.title("终拍读数"), self.tip("以游戏实时画面为准"))
+            if not historic and self.settings.play and self.settings.max_bid:
+                stack.addWidget(self.text(bid_mode_summary(self.settings), "blue", bold=True))
             stack.addWidget(self.text(f"最高价  {money(f.get('highest'))}      预览价  {money(f.get('preview'))}"))
+            price = verified_bid(snap)
+            own = money(price) if price else "未读到"
+            title = "该帧本人已报" if historic else "本人已报"
+            stack.addWidget(self.text(f"{title}  {own}      剩余次数  {money(f.get('left'))}"))
             price = next_quote(s.get("room"), f)
             if f.get("leading") is True:
                 stack.addWidget(self.tip("本次读数显示已领先。", "good"))
+            elif f.get("left") == 0:
+                stack.addWidget(self.tip("出价次数已用完。"))
             elif price is not None and not paused and cap is not None:
                 limit = min(cap, self.settings.max_bid) if self.settings.play and not historic else cap
                 if not historic and self.settings.play and not self.settings.max_bid:
@@ -215,7 +433,7 @@ class Views:
                 elif price > limit:
                     stack.addWidget(self.tip(f"下一档 {price:,} 超过上限 {limit:,}，不跟价。", "bad"))
                 else:
-                    stack.addWidget(self.tip(f"下一档 {price:,} 在上限内，还需核实余额、倒计时与确认按钮。", "accent"))
+                    stack.addWidget(self.tip(f"下一档 {price:,} 在上限内，还需核实本人报价、次数、余额、倒计时和按钮。", "accent"))
             if r.get("low_sample_caps"):
                 stack.addWidget(line())
                 stack.addWidget(self.tip("各分位数扣费后的终拍上限"))
@@ -227,10 +445,9 @@ class Views:
             self.rankings(page, snap, historic)
         mode = r.get("mode") or "数学估价"
         stack = page.card(self.title("估价依据"), self.badge(mode, "blue", "sky"))
-        stack.addLayout(row(self.tip("P10 – P90"), None,
-                            self.text(f"{money(r.get('low'))}  –  {money(r.get('high'))}", bold=True, wrap=False)))
+        self.interval_lines(stack, r)
         stack.addLayout(row(self.tip("平均估价"), None, self.text(money(r.get("mean")))))
-        stack.addLayout(row(self.tip("入场费  /  已付线索费"), None,
+        stack.addLayout(row(self.tip("入场费  /  局内累计投入"), None,
                             self.text(f"{money(s.get('room'))}  /  {money(s.get('spent'))}")))
         if eff is not None:
             stack.addLayout(row(self.tip("加权有效样本"), None,
@@ -242,11 +459,17 @@ class Views:
                                       + (f" 等 {len(values)} 种" if len(values)>6 else "")))
         stack.addWidget(line())
         if quantile:
-            note = f"本次按 {quantile} 扣除入场费和已付线索费，再向下取到可出价档位。每次只核对下一档，不直接按上限报价。"
+            note = f"本次按 {quantile} 扣除入场费和局内投入，再向下取到可出价档位。每次只核对下一档，不直接按上限报价。"
         elif paused:
             note = "该快照暂停付款。低样本策略只适用于终拍，模拟估值完全相同或还有其他警告时仍会暂停。"
         else:
-            note = "常规上限取 P25，扣除入场费和已付线索费，再向下取到可出价档位。低于起拍价时上限为 0。"
+            normal = r.get("normal_bid", DEFAULT_NORMAL_BID)
+            basis = ""
+            if normal in NORMAL_BIDS:
+                value = r.get(NORMAL_BID_FIELDS[normal])
+                amount = f"（{money(value)} 币）" if type(value) is int else ""
+                basis = f"常规上限取 {normal.upper()}{amount}，"
+            note = basis + "扣除入场费和局内投入，再向下取到可出价档位。低于起拍价时上限为 0。"
         stack.addWidget(self.tip(note))
         items, partial = s.get("items") or [], s.get("partial") or []
         pack = r.get("packing") or {}
@@ -285,6 +508,8 @@ class Views:
         ranking = r.get("ranking") or []
         title = "历史线索评分" if historic else "线索优先级"
         stack = page.card(self.title(title), self.tip("评分 = 预计误差减少 − 成本"))
+        if not historic and self.settings.play and snap.get("stage") == "线索拍卖":
+            stack.addWidget(self.text("公共线索竞价  " + public_bid_summary(self.settings), "blue", bold=True))
         offers = {o["id"]:o for o in snap.get("offers",[]) if o.get("id")}
         if not ranking:
             stack.addWidget(self.text("当前没有可比较的线索。", "muted"))

@@ -7,10 +7,17 @@ import sys
 import time
 from pathlib import Path
 
-from auction.bidding import DEFAULT_LOW_SAMPLE_BID, LOW_SAMPLE_BIDS, selected_quantile
+from auction.bidding import (DEFAULT_LOW_SAMPLE_BID, LOW_SAMPLE_BIDS, selected_quantile,
+                             DEFAULT_NORMAL_BID, NORMAL_BIDS, check_normal_bid,
+                             DEFAULT_FINAL_BID_MODE, DEFAULT_MINIMUM_BID_SECONDS,
+                             DEFAULT_FINAL_STOP_SECONDS, FINAL_BID_MODES, check_final_options,
+                             DEFAULT_PUBLIC_STOP_SECONDS, check_public_stop)
 from .desktop import ForegroundChange, window_change
-from .session import Action, Match, ROOMS
+from .session import AGENT, ADJUSTMENTS, REJECTION_STAGES, Action, Match, ROOMS
+from auction.beta import Beta, summary as beta_summary
 from .vision import ScreenReader
+
+NO_RECORD_NOTE = "不读写对局记录，仍可读取已有的本机模型和校准汇总"
 
 
 def _log(monitor, message):
@@ -28,7 +35,7 @@ def _payment_reason(warnings):
 
 
 def _action_text(action, result=None):
-    text = action.name
+    text = "补购" if action.purchase_retry else action.name
     if action.slot:
         text += f" {action.slot} 号（{action.clue}）"
         if result:
@@ -37,13 +44,26 @@ def _action_text(action, result=None):
             if choice.get("text"):
                 text += " " + choice["text"]
     if action.cost:
-        text += f" {action.cost:,} 币"
+        text += (" 预计" if action.name == "最低出价" else "") + f" {action.cost:,} 币"
     return text
 
 
 def describe(match, action):
     text = match.status
     if match.result and not match.done:
+        if match.result.get("beta"):
+            text += " · " + beta_summary(match.result["beta"])
+        if match.rush:
+            from auction.rush import VERDICTS
+            hint = match.rush
+            text += f" · AI 抢拍 {VERDICTS[hint['decision']]} · {hint['reason']}"
+            if hint.get("fee"):
+                text += f" · 抢拍费 {hint['fee']:,}"
+            if "delta" in hint:
+                text += f" · 抢后上限 {hint['cap']:,} · 相对等待估算 {hint['delta']:+,}"
+            if "rush_dividend" in hint:
+                text += (f" · 预计分红 抢 {hint['rush_dividend']:,} / 等 {hint['wait_dividend']:,}"
+                         f" · 抢后靠分红回本 {hint['recovery_rate']:.0%}（对手报到 {hint['break_even_bid']:,}）")
         repeated = [f"{r['id']} {r.get('reason') or '已知'}" for r in match.result.get('ranking',[])
                     if r.get('redundant')]
         if repeated:
@@ -138,16 +158,30 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
     if play and binding is not None:
         raise ValueError('自动操作必须使用前台校验')
     previous = None
+    last_rush = None
+    def show_rush(data):
+        # Unlike archived snapshots this signal also clears on transitions
+        # and restores a previously seen frame after a temporary obstruction.
+        nonlocal last_rush
+        if monitor and monitor.emit and data != last_rush:
+            monitor.emit("rush", data)
+            last_rush = data
+
     payment_state = None
     reported = set()
     # Waiting at the lobby must not consume the auction's own time limit.
     waiting = binding is not None and not match.started
     deadline = time.monotonic() + (1800 if waiting else 600)
-    while not match.done and not desk.abort.wait(.25):
+    # Track a moving final quote promptly. Each preview change still requires
+    # two matching observations and an independent pre-click capture.
+    poll = .25
+    while not match.done and not desk.abort.wait(poll):
         if (not continuous or (play and match.started)) and time.monotonic() > deadline:
             match.stop("30 分钟未进入拍卖，已停止" if waiting else "本局已到 10 分钟时限")
             break
         current = binding.target() if binding else desk.foreground()
+        if not current or (window and current != window):
+            show_rush(None)
         if window and current != window:
             if binding and not current and binding.reconnect(window):
                 reader.reset_match()
@@ -179,9 +213,12 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
         window = current
         frame = (binding or desk).capture(window,reader)
         if isinstance(frame, ForegroundChange):
+            show_rush(None)
             window = _recover_startup(desk, window, frame.current, reader, match, play, monitor)
             continue
         if frame is None:
+            show_rush(None)
+            match.last_rush_button = None
             note = (binding or desk).note
             if note:
                 match.last_key = None
@@ -192,18 +229,30 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
             continue
         if monitor and play:
             monitor.observe_stage(frame.get('stage'))
+        # The foreground capture already blocks for a brand-new frame. Keep
+        # the short end-of-auction window for OCR and click rechecks.
+        poll = .25
+        if play:
+            phase = frame.get("stage")
+            if phase in REJECTION_STAGES or phase == "最终拍卖":
+                poll = .015
+            elif phase == "线索拍卖" and match.public:
+                poll = .06
         action = match.observe(frame)
+        show_rush(match.rush)
         if play and monitor and match.decision_note:
             token = (match.turn, match.stage, match.decision_note)
             if token not in reported:
-                monitor.trace("线索核验" if action else "暂不点击",
+                check = "终拍核验" if match.stage == "最终拍卖" else "线索核验"
+                monitor.trace(check if action else "暂不点击",
                               f"第 {match.turn} 轮 · {match.stage} · {match.decision_note}")
                 reported.add(token)
         if waiting and match.started:
             waiting = False
             deadline = time.monotonic()+600
         payment_note = ""
-        if play and match.started and match.result and not match.done:
+        if (play and match.started and match.result and not match.done
+                and frame.get("stage") not in ("结算", *REJECTION_STAGES)):
             # A missing frame or a failed estimate cannot clear the pause.
             warnings = match.result.get("warnings")
             quantile = selected_quantile(match.result)
@@ -226,10 +275,13 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                 payment_state = payment
         if monitor:
             stage = frame.get('stage') or '等待拍卖界面'
-            if match.done:
+            if (match.done or stage in ("结算", *REJECTION_STAGES)
+                    or (not frame.get("stage") and match.last_submission and match.collision_after is not None)):
                 monitor.update(match.status)
             elif not match.started:
                 monitor.update(stage+' · '+match.status)
+            elif stage == "抢拍公示":
+                monitor.update("有人抢拍，暂停点击，等待购买页恢复或进入终拍")
             elif not match.result or not frame.get('stage'):
                 monitor.update(match.status if not match.result else stage)
             else:
@@ -256,47 +308,73 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
         read_at = time.monotonic()
         fresh = desk.capture(window, reader)
         if isinstance(fresh, ForegroundChange):
+            show_rush(None)
             window = _recover_startup(desk, window, fresh.current, reader, match, play, monitor)
             continue
         if fresh is None or match.fingerprint(fresh) != match.fingerprint(frame):
             match.last_key = None
+            if fresh and fresh.get("stage") == frame.get("stage") == "最终拍卖":
+                # Keep the changed price as read one. It cannot authorize a
+                # click without another matching read and a new recheck.
+                match.observe(fresh)
+            show_rush(None)
+            if fresh and fresh.get("stage") == "抢拍公示":
+                match.rush_closed = "notice"
             if fresh is None and monitor:
                 monitor.update(desk.note)
                 monitor.trace('暂停复核', desk.note)
             elif monitor:
                 token = (match.turn, match.stage, action.name)
                 if token not in reported:
-                    monitor.trace('复核取消', f'第 {match.turn} 轮 · {action.name} · 点击前画面变化')
+                    reason = "点击前出现抢拍公示" if fresh.get("stage") == "抢拍公示" else "点击前画面变化"
+                    monitor.trace('复核取消', f'第 {match.turn} 轮 · {action.name} · {reason}')
                     reported.add(token)
             continue
-        if match.observe(fresh) != action:
+        rechecked = match.observe(fresh)
+        show_rush(match.rush)
+        if rechecked != action:
             continue
         if not desk.click(window, action, read_at):
             note = getattr(desk, "note", "")
             if monitor and isinstance(note,str) and note:
                 monitor.trace("点击取消",action.name+" · "+note)
-            if action.name=="线索竞价" and isinstance(note,str) and "画面已过期" in note:
+            if (action.name in ("线索竞价", "购买", *ADJUSTMENTS, "确认出价", "最低出价", "关闭撞价提示")
+                    and isinstance(note,str) and "画面已过期" in note):
                 match.last_key = None
                 if monitor:
                     monitor.trace("跳过旧报价",note)
-                _log(monitor, "线索报价复核过期，本次未出价")
+                _log(monitor, f"{action.name}复核过期，未点击，重新读屏")
                 continue
             match.stop(note if isinstance(note, str) and note else "窗口、按键或画面时效不符合要求，已停止")
             break
         if monitor:
-            detail = action.name
+            detail = "补购" if action.purchase_retry else action.name
             if action.name == "开始匹配" and match.match_requests:
                 detail += f" · 重新匹配 · 本局第 {match.match_requests+1} 次"
             if action.slot:
                 detail += f" · {action.slot} 号 · {action.cost:,} 币"
             elif action.name == "确认出价":
-                detail += f" · {action.cost:,} 币"
-            if action.name=="线索竞价" and match.public.note:
-                detail += " · " + match.public.note
+                detail += f" · {action.cost:,} 币 · 提交前剩余 {action.bid_left} 次"
+            elif action.name == "最低出价":
+                detail += f" · 预计 {action.cost:,} 币 · 提交前剩余 {action.bid_left} 次"
+            elif action.name in ADJUSTMENTS:
+                detail += f" · 目标预览 {action.cost:,} 币"
+            if action.name in (*ADJUSTMENTS, "最低出价", "确认出价"):
+                detail += f" · 剩余 {fresh['final']['seconds']} 秒"
+            if action.name=="线索竞价":
+                detail += f" · 剩余 {fresh['shop_seconds']} 秒"
+                if match.public.note:
+                    detail += " · " + match.public.note
             monitor.trace('已尝试点击', detail)
         match.acknowledge(action)
+        show_rush(None)
         match.last_key = None
-        desk.abort.wait(.5)
+        if action.name in (*ADJUSTMENTS, "关闭撞价提示"):
+            desk.abort.wait(.02)
+        elif action.name in ("最低出价", "确认出价", "线索竞价"):
+            desk.abort.wait(.10)
+        else:
+            desk.abort.wait(.5)
     if not match.done:
         match.stop("F8 已停止")
     if match.status != previous:
@@ -507,7 +585,15 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
     auto_match = args.play and getattr(args,"auto_match",False)
     convert = auto_match and getattr(args,"convert_rewards",False)
     public_cap = getattr(args,"public_bid_cap",0) if args.play else 0
+    public_stop = getattr(args, "public_stop_seconds", DEFAULT_PUBLIC_STOP_SECONDS)
+    check_public_stop(public_stop)
+    normal_bid = getattr(args, "normal_bid", DEFAULT_NORMAL_BID)
+    check_normal_bid(normal_bid)
     low_sample_bid = getattr(args, "low_sample_bid", DEFAULT_LOW_SAMPLE_BID)
+    final_mode = getattr(args, "final_bid_mode", DEFAULT_FINAL_BID_MODE)
+    minimum_seconds = getattr(args, "minimum_bid_seconds", DEFAULT_MINIMUM_BID_SECONDS)
+    stop_seconds = getattr(args, "final_stop_seconds", DEFAULT_FINAL_STOP_SECONDS)
+    check_final_options(final_mode, minimum_seconds, stop_seconds)
     if low_sample_bid not in LOW_SAMPLE_BIDS:
         raise ValueError("无法识别低样本终拍策略")
     if args.play and args.max_bid is None:
@@ -521,16 +607,27 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
     log = partial(_log, monitor)
     log(f"数学估价 · {args.room} · {limit} · F8 停止 · "
         "简体中文、16:9 绝区零原生客户端")
+    log(f"常规终拍 · {normal_bid.upper()} 扣除入场费与已付费用，向下取到合法档位")
     log("低样本终拍 · " + ("暂停付款" if low_sample_bid == "pause" else
         f"{low_sample_bid.upper()} 扣费取档 · 仅调整终拍上限，其他警告仍暂停"))
     if args.play:
+        final_rule = (f"终拍被反超后按档跟价，上限 {args.max_bid:,} 币"
+                      if args.max_bid else "终拍自动出价已关闭")
         log(f"自动操作已开启（实验性） · 每局个人线索预算 {args.clue_budget:,} 币 · "
-            f"每局终拍最多提交一次，上限 {args.max_bid:,} 币")
+            f"{final_rule}")
+        if args.max_bid and final_mode == "minimum":
+            log(f"优先最低出价 · 剩余 {minimum_seconds} 秒起 · 首口和接近上限时用固定价"
+                " · 最低出价会直接提交，对手同时涨价仍可能超限")
+        elif args.max_bid:
+            log("终拍逐档加价 · 核实预览后确认")
+        if args.max_bid:
+            log(f"终拍少于 {stop_seconds} 秒停止出价 · 先调预览，点击前重新核价")
         if auto_match:
             log(f"自动匹配、准备和结算返回 · 匹配未开局退回选场时自动重排 · 每局入场费 {ROOMS[args.room][0]:,} 币 · "
                 +("获拍后全部转竞拍硬币" if convert else "获拍后请手动选物"))
         if public_cap:
-            log(f"公共线索自动竞价 · 每张上限 {public_cap:,} 币 · 预留一档，仍有同时涨价风险")
+            log(f"公共线索自动竞价 · 每张上限 {public_cap:,} 币 · 下一口等于上限仍可拍 · "
+                f"少于 {public_stop} 秒停 · 同时涨价仍可能超限")
         else:
             log("公共线索自动竞价已关闭，仅提示建议")
         log("请切回游戏并保持前台。开局前失焦或移动窗口可等候 30 秒恢复。"
@@ -575,10 +672,16 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
             reader.auto_match = auto_match
             reader.public_bid = bool(public_cap)
             writer = writer_factory(play=args.play) if recording or emit else discard_event
+            archive = getattr(writer, "path", None) if recording else None
+            beta = Beta.live(ROOMS[args.room][0], AGENT,
+                             archive=archive if isinstance(archive, Path) else None)
             match = Match(partial(predict, use_ai=False), _publish(writer, emit) if emit else writer, args.room,
                           args.max_bid if args.max_bid is not None else 20_000_000,
                           args.clue_budget,auto_match=auto_match,public_bid_cap=public_cap,
-                          low_sample_bid=low_sample_bid)
+                          public_stop_seconds=public_stop,
+                          normal_bid=normal_bid, low_sample_bid=low_sample_bid, play=args.play, beta=beta,
+                          final_bid_mode=final_mode, minimum_bid_seconds=minimum_seconds,
+                          final_stop_seconds=stop_seconds)
             try:
                 progress = str(index+1) if continuous else f"{index+1}/{args.games}"
                 if emit:
@@ -587,7 +690,8 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
                 if monitor:
                     monitor.trace('等待游戏前台', f'第 {progress} 局')
                     if args.play:
-                        monitor.trace('本局预算', f'个人线索共 {args.clue_budget:,} 币 · 公共线索每张 {public_cap:,} 币')
+                        monitor.trace('本局预算', f'个人线索共 {args.clue_budget:,} 币 · 公共线索每张 {public_cap:,} 币'
+                                      + (f' · 少于 {public_stop} 秒停' if public_cap else ''))
                 window = live(reader, match, args.play, desk=desk, window=window,
                               binding=binding,monitor=monitor,continuous=continuous)
             except KeyboardInterrupt:
@@ -620,23 +724,38 @@ def main():
     parser = argparse.ArgumentParser(description="叶瞬光 · 纯数学估价。默认只读采集一局，F8 停止。")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--play", action="store_true", help="开启实验性前台点击，需要指定 --max-bid")
-    mode.add_argument("--replay", type=Path, nargs="+", help="离线读图或回放 ZIP，不点击、不写入对局库")
+    mode.add_argument("--replay", type=Path, nargs="+", help=f"离线读图或回放 ZIP，不点击，{NO_RECORD_NOTE}")
     recording = parser.add_mutually_exclusive_group()
     recording.add_argument("--record", action="store_true", default=True,
                            help="实时模式保存本机对局并整理样本（默认开启）")
     recording.add_argument("--no-record", dest="record", action="store_false",
-                           help="实时模式仅显示控制台建议，不读写对局库或汇总")
+                           help=f"关闭实时采集，{NO_RECORD_NOTE}")
     parser.add_argument("--room", choices=ROOMS, default="新贵场")
     parser.add_argument("--foreground-only",action="store_true",help="改用前台桌面截图，须移开遮挡游戏的其他窗口")
     parser.add_argument("--auto-match",action="store_true",help="自动匹配、准备、结算返回，按局数继续，每局消耗入场费")
     parser.add_argument("--convert-rewards",action="store_true",help="自动匹配模式下将本次获拍可选物品全部转成竞拍硬币")
     parser.add_argument("--public-bid-cap",type=int,default=0,help="公共线索自动竞价单卡上限，0 禁用")
+    parser.add_argument("--public-stop-seconds", type=int, default=DEFAULT_PUBLIC_STOP_SECONDS,
+                        help="公共线索剩余时间低于此秒数时停止竞价，1–60 秒，默认 3")
     parser.add_argument("--games", type=int, default=1, help="最多运行局数，0 不限局数，F8 停止，默认 1")
-    parser.add_argument("--max-bid", type=int, default=None, help="每局一次终拍提交上限，0 为禁用")
+    parser.add_argument("--max-bid", type=int, default=None, help="终拍最高报价，包含被反超后的跟价，0 为禁用")
+    parser.add_argument("--final-bid-mode", choices=FINAL_BID_MODES, default=DEFAULT_FINAL_BID_MODE,
+                        help="step 逐档加价，minimum 优先最低出价（会直接提交，同时涨价可能超限）")
+    parser.add_argument("--minimum-bid-seconds", type=int, default=DEFAULT_MINIMUM_BID_SECONDS,
+                        help="优先最低出价模式从剩余多少秒开始，3–60 秒，默认 8 秒")
+    parser.add_argument("--final-stop-seconds", type=int, default=DEFAULT_FINAL_STOP_SECONDS,
+                        help="终拍剩余时间少于此秒数时停止出价，1–60 秒，默认 3 秒")
+    parser.add_argument("--normal-bid", choices=NORMAL_BIDS, default=DEFAULT_NORMAL_BID,
+                        help="常规终拍上限采用的箱值分位，默认 p25")
     parser.add_argument("--low-sample-bid", choices=LOW_SAMPLE_BIDS, default=DEFAULT_LOW_SAMPLE_BID,
                         help="仅有效样本不足时的终拍上限策略，默认 p50")
     parser.add_argument("--clue-budget", type=int, default=12000, help="每局个人线索预算，默认 12000")
     args = parser.parse_args()
+    try:
+        check_public_stop(args.public_stop_seconds)
+        check_final_options(args.final_bid_mode, args.minimum_bid_seconds, args.final_stop_seconds)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.play and args.max_bid is None:
         parser.error("--play 需要显式传入 --max-bid，单位为币")
     if (args.auto_match or args.public_bid_cap) and not args.play:
@@ -653,10 +772,14 @@ def main():
         parser.error("实时读屏仅支持 Windows")
     from auction import predict
     if args.replay:
-        print("离线回放 · 不点击，不读写实战库或统计")
+        print(f"离线回放 · 不点击，{NO_RECORD_NOTE}")
         limit = args.max_bid if args.max_bid is not None else 20_000_000
+        beta = Beta.load(ROOMS[args.room][0], AGENT)
         match = Match(partial(predict, use_ai=False), discard_event,
-                      args.room, limit, args.clue_budget, low_sample_bid=args.low_sample_bid)
+                      args.room, limit, args.clue_budget, normal_bid=args.normal_bid,
+                      low_sample_bid=args.low_sample_bid, beta=beta,
+                      final_bid_mode=args.final_bid_mode, minimum_bid_seconds=args.minimum_bid_seconds,
+                      final_stop_seconds=args.final_stop_seconds)
         offline(args.replay, ScreenReader(), match)
     else:
         collect(args, predict)

@@ -13,11 +13,12 @@ from PySide6.QtWidgets import (QApplication, QFrame, QMessageBox, QSizeGrip, QVB
 
 from auction.metadata import LOG
 from auction.bidding import selected_quantile
+from auction.rush import VERDICTS
 from panel_form import Preferences
 from panel_history import recent_matches
 from panel_runner import Runner
 from panel_settings import FLOWS, Settings, load_settings, save_settings
-from panel_views import Views, money
+from panel_views import Views, bid_cap_label, bid_mode_summary, bid_summary, money, public_bid_summary
 from panel_widgets import DARK, LIGHT, Page, box, button, icon, label, line, row, style
 
 
@@ -81,7 +82,7 @@ class Assistant(QWidget, Views):
         self.f8.activated.connect(self.stop)
 
     def reset_view(self):
-        self.snap = self.end = None
+        self.snap = self.end = self.live_rush = None
         self.status = self.advice = self.decision = self.game = ""
 
     def header(self):
@@ -170,7 +171,7 @@ class Assistant(QWidget, Views):
         if small:
             self.full_size = self.size()
             self.setMinimumSize(352, 300)
-            self.resize(358, 406)
+            self.resize(358, 468)
         else:
             self.setMinimumSize(414, 490)
             self.resize(self.full_size)
@@ -324,10 +325,15 @@ class Assistant(QWidget, Views):
                             self.text(f"{money(s.clue_budget)} / 局   ·   {price} / 张", bold=True, wrap=False)))
         choice = "暂停" if s.low_sample_bid == "pause" else s.low_sample_bid.upper()
         stack.addLayout(row(self.tip("终拍策略"), None,
-                            self.text(f"常规 P25   ·   低样本 {choice}", bold=True, wrap=False)))
+                            self.text(f"常规 {s.normal_bid.upper()}   ·   低样本 {choice}", bold=True, wrap=False)))
+        stack.addLayout(row(self.badge("AI 预测  Beta", "blue", "sky"),
+                            self.tip("隐藏件数与价值、对手报价、估价可信度")))
         if s.play:
-            for name, value, unit in (("公共线索上限", s.public_bid_cap, "张"), ("终拍上限", s.max_bid, "局")):
-                stack.addLayout(row(self.tip(name), None, self.text(f"{money(value)} / {unit}" if value else "关闭", bold=True)))
+            stack.addLayout(row(self.tip("公共线索上限"), None, self.text(public_bid_summary(s), bold=True, wrap=False)))
+            stack.addLayout(row(self.tip("终拍上限"), None,
+                                self.text(f"{money(s.max_bid)} / 局" if s.max_bid else "关闭", bold=True)))
+            if s.max_bid:
+                stack.addLayout(row(self.tip("出价方式"), None, self.text(bid_mode_summary(s), bold=True, wrap=False)))
             stack.addWidget(self.tip("自动点击可能花费竞拍硬币。请保持游戏前台，面板不要遮挡点击区域。", "accent"))
         else:
             stack.addWidget(self.tip("手动模式只给建议，不点击。"
@@ -358,6 +364,7 @@ class Assistant(QWidget, Views):
         if self.small:
             if self.end and self.snap:
                 stack.addWidget(self.title("结算箱值   " + money(self.end.get("actual"))))
+                stack.addWidget(self.text(bid_summary(self.end.get("confirmed_bid"))))
                 stack.addWidget(self.text("本局净收益   " + money(self.end.get("net"), True)))
             elif current:
                 result = self.snap["result"]
@@ -366,15 +373,33 @@ class Assistant(QWidget, Views):
                 cap = "暂停付款" if paused else money(result.get("bid_cap"))
                 stack.addWidget(line())
                 stack.addLayout(row(self.tip("箱值 P50"), None, self.text(money(result.get("median")), "ink", 18, True, False)))
-                title = f"低样本上限  ·  {quantile}" if quantile else "数学上限"
-                stack.addLayout(row(self.tip(title), None, self.text(cap, "bad" if paused else "accent" if quantile else "good", 17, True, False)))
+                title = bid_cap_label(result, quantile)
+                stack.addLayout(row(self.text(title, "muted", 12, wrap=False), None,
+                                    self.text(cap, "bad" if paused else "accent" if quantile else "good", 17, True, False)))
+                if s.play and s.max_bid and self.snap.get("stage") == "最终拍卖":
+                    stack.addWidget(self.tip(bid_mode_summary(s), "blue"))
+                elif s.play and self.snap.get("stage") == "线索拍卖":
+                    stack.addWidget(self.tip("公共线索竞价  " + public_bid_summary(s), "blue"))
+                if self.live_rush:
+                    hint = self.live_rush
+                    verdict = VERDICTS.get(hint["decision"], "待核实")
+                    color = "good" if hint["decision"] == "consider" else "blue"
+                    detail = ("比等待 " + money(hint["delta"], True) if "rush_dividend" in hint
+                              else "费用 " + money(hint.get("fee")))
+                    stack.addWidget(self.text(f"AI 抢拍  ·  {verdict}    {detail}", color, 13, True))
+                    stack.addWidget(self.tip(hint["reason"]))
                 if paused:
                     stack.addWidget(self.tip(str(paused[0]), "bad"))
                 elif self.advice or self.decision:
                     stack.addWidget(self.text(self.advice or self.decision, "accent", 13, True))
+                self.interval_lines(stack, result, compact=True)
+                self.compact_beta(stack, result.get("beta"))
             elif not self.busy and s.play:
-                stack.addWidget(self.tip(f"个人 {money(s.clue_budget)} / 局   ·   公共 {money(s.public_bid_cap)} / 张"))
+                stack.addWidget(self.tip(f"个人线索 {money(s.clue_budget)} / 局"))
+                stack.addWidget(self.tip("公共线索竞价  " + public_bid_summary(s)))
                 stack.addWidget(self.tip(f"终拍上限 {money(s.max_bid)} / 局"))
+                if s.max_bid:
+                    stack.addWidget(self.tip(bid_mode_summary(s), "blue"))
             elif self.busy and not self.stopping:
                 stack.addWidget(self.tip("自动操作需保持游戏前台。" if s.play else "手动模式仅提供建议。"))
             return page
@@ -386,11 +411,11 @@ class Assistant(QWidget, Views):
             if self.decision and current and (not self.advice or self.advice not in self.decision):
                 stack.addWidget(self.tip("最近操作记录  " + self.decision, "muted"))
         if self.end and self.snap:
-            self.settlement(page, self.end, self.snap)
+            self.settlement(page, self.end, self.snap, self.end.get("confirmed_bids", ()))
         if self.snap:
             if not current:
                 page.stack.addWidget(self.tip("上次拍前快照  ·  非实时建议"))
-            self.snapshot(page, self.snap, not current)
+            self.snapshot(page, self.snap, not current, self.live_rush if current else None)
             if self.end:
                 self.final_board(page, self.end)
         if not self.busy or not self.snap:
@@ -405,7 +430,8 @@ class Assistant(QWidget, Views):
             self.recent_card(page, self.last_game)
         elif not self.snap:
             stack = page.card(self.title("怎样看懂估价"))
-            for title, note in (("整箱估价", "取模拟价值的中位数，P10 到 P90 表示中间八成的估值范围。"),
+            for title, note in (("整箱估价", "取模拟价值的中位数，P10 到 P90 表示模拟结果的中间八成。"),
+                                ("实战校准", "有足够对局时，根据历史误差扩展模拟区间，仅供参考。"),
                                 ("线索优先级", "按减少的估价误差扣除成本排序，跳过重复线索。"),
                                 ("上限为 0", "模拟估值完全相同、排布无法核实或扣费后低于起拍价时，建议暂不出价。")):
                 stack.addLayout(row(self.text(title, "blue", 13, True, False), (self.text(note), 1)))
@@ -493,6 +519,8 @@ class Assistant(QWidget, Views):
                         reset = True
             elif kind == "decision":
                 self.decision = value
+            elif kind == "rush":
+                self.live_rush = value
             elif kind == "advice":
                 self.advice = value
             elif kind == "error":

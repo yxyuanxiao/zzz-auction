@@ -11,7 +11,7 @@ def _stop_reason(reason):
     # The role name can be an unverified string from the screen reader.
     if reason.startswith("1P 为"):
         return "1P 与指定角色不符"
-    if reason.startswith("结算箱值"):
+    if reason.startswith("结算箱值 "):
         return "已配对结算" if "已配对" in reason else "结算缺拍前快照"
     return reason
 
@@ -63,7 +63,7 @@ class Monitor:
     def trace(self, event, detail=''):
         """Low-volume, local automatic-play diagnostics independent of snapshots."""
         if self.emit:
-            if event in ('线索核验', '暂不点击', '暂停自动付款', '恢复付款核验', '复核取消',
+            if event in ('线索核验', '终拍核验', '暂不点击', '暂停自动付款', '恢复付款核验', '复核取消',
                          '点击取消', '跳过旧报价', '已尝试点击'):
                 self.emit('decision', f'{event} · {detail}')
             elif event in ('加载识别模型', '输入权限', '本局预算'):
@@ -82,7 +82,8 @@ class Monitor:
 
     def observe_stage(self, stage):
         if stage != self.stage and stage in ('选场', '角色选择', '匹配中', '匹配成功', '线索购买',
-                                             '线索拍卖','查看盘面','公共线索','最终拍卖','线索记录','表格','结算'):
+                                             '线索拍卖','查看盘面','公共线索','抢拍公示','最终拍卖','终拍出价过低','线索出价过低',
+                                             '线索记录','表格','结算'):
             self.trace('界面', stage)
             self.stage = stage
 

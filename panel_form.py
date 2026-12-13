@@ -1,12 +1,16 @@
 """Panel preferences. No changes are applied to a session already in flight."""
 from dataclasses import asdict
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QSignalBlocker
 from PySide6.QtWidgets import QButtonGroup, QLineEdit, QSlider
 
-from auction.bidding import LOW_SAMPLE_BIDS
+from auction.bidding import (LOW_SAMPLE_BIDS, MAX_BID_SECONDS, MAX_PUBLIC_STOP_SECONDS, MIN_BID_SECONDS,
+                             MIN_FINAL_STOP_SECONDS, MIN_PUBLIC_STOP_SECONDS, NORMAL_BIDS)
 from panel_settings import FLOWS, Settings
 from panel_widgets import Page, Toggle, box, button, line, row
+
+
+AUTO_FIELDS = ("public_bid_cap", "public_stop_seconds", "max_bid", "final_stop_seconds")
 
 
 class Preferences(Page):
@@ -35,13 +39,31 @@ class Preferences(Page):
         self.number(stack, "games", "运行局数", "0 表示不限局数，F8 停止")
         stack = self.card(ui.title("出价与线索"), ui.tip("原始币数  ·  0 关闭对应付款"))
         self.number(stack, "clue_budget", "个人线索 · 每局总预算", "手动时用于判断可购买的线索")
-        self.number(stack, "public_bid_cap", "公共线索 · 每张上限", "预留一档，仍有同时涨价风险")
-        self.number(stack, "max_bid", "终拍 · 每局出价上限", "同时受数学上限和余额约束")
+        self.number(stack, "public_bid_cap", "公共线索 · 每张上限", "按下一口报价核对，同时涨价可能超限")
+        self.number(stack, "public_stop_seconds", "公共线索 · 停止出价秒数",
+                    f"可填 {MIN_PUBLIC_STOP_SECONDS}–{MAX_PUBLIC_STOP_SECONDS} 秒，等于仍可报，低于才停")
+        self.number(stack, "max_bid", "终拍 · 每局出价上限", "被反超后跟价，受估价和余额约束")
+        stack.addWidget(line())
+        stack.addLayout(row(ui.text("终拍出价方式", bold=True), None, ui.tip("仅自动操作时生效")))
+        self.segments(stack, "final_bid_mode", (("step", "逐档加价"), ("minimum", "优先最低出价")))
+        self.dynamic.extend(self.fields["final_bid_mode"].buttons())
+        self.number(stack, "minimum_bid_seconds", "最低出价 · 开始秒数",
+                    f"可填 {MIN_BID_SECONDS}–{MAX_BID_SECONDS} 秒，仅优先最低出价时生效")
+        self.number(stack, "final_stop_seconds", "终拍 · 停止出价秒数",
+                    f"可填 {MIN_FINAL_STOP_SECONDS}–{MAX_BID_SECONDS} 秒，等于仍可报，低于才停")
+        self.mode_info = ui.tip("")
+        self.mode_risk = ui.tip("点击「最低出价」会直接提交，对手同时涨价可能超限。", "accent")
+        stack.addWidget(self.mode_info)
+        stack.addWidget(self.mode_risk)
+        stack.addWidget(line())
+        stack.addLayout(row(ui.text("常规终拍", bold=True), None, ui.tip("越靠左越保守")))
+        self.segments(stack, "normal_bid", ((v, v.upper()) for v in NORMAL_BIDS))
+        stack.addWidget(ui.tip("P37.5 取模拟箱值的第 37.5 百分位，P50 取中位数。各档均扣除入场费和局内投入。"))
         stack.addWidget(line())
         stack.addLayout(row(ui.text("低样本终拍", bold=True), None, ui.tip("越靠左越保守")))
         self.segments(stack, "low_sample_bid",
                       ((v, "暂停" if v == "pause" else v.upper()) for v in LOW_SAMPLE_BIDS))
-        stack.addWidget(ui.tip("仅在有效样本不足、模拟估值有差异且无其他警告时生效。P50 比常规 P25 更积极，仍扣除入场费和已付线索费。"))
+        stack.addWidget(ui.tip("仅在有效样本不足、模拟估值有差异且无其他警告时生效。与常规终拍独立设置，扣费规则相同。"))
         stack = self.card(ui.title("自动对局流程"), ui.tip("入场费另计"))
         group = QButtonGroup(self)
         self.fields["flow"] = group
@@ -99,12 +121,34 @@ class Preferences(Page):
         edit.setFixedWidth(119)
         stack.addLayout(row((details,1), edit))
         self.fields[key] = edit
-        if key in ("public_bid_cap", "max_bid"):
+        if key in AUTO_FIELDS:
             self.dynamic.append(edit)
 
     def availability(self):
+        active = self.fields["play"].isChecked() and not self.ui.busy
+        modes = self.fields["final_bid_mode"]
+        if not active and self.ui.invalid:
+            # An unfinished edit (or incompatible pair of timers) must not
+            # trap a manual user with a disabled field blocking startup.
+            for b in modes.buttons():
+                if b.property("choice") == self.ui.settings.final_bid_mode:
+                    b.setChecked(True)
+            for key in (*AUTO_FIELDS, "minimum_bid_seconds"):
+                edit = self.fields[key]
+                with QSignalBlocker(edit):
+                    edit.setText(f"{getattr(self.ui.settings, key):,}")
         for item in self.dynamic:
-            item.setEnabled(self.fields["play"].isChecked() and not self.ui.busy)
+            item.setEnabled(active)
+        minimum = modes.checkedButton().property("choice") == "minimum"
+        timer = self.fields["minimum_bid_seconds"]
+        if timer.isEnabled() and active and not minimum:
+            with QSignalBlocker(timer):
+                timer.setText(str(self.ui.settings.minimum_bid_seconds))
+        timer.setEnabled(minimum and active)
+        self.mode_risk.setVisible(minimum)
+        self.mode_info.setText(
+            "仅在开始至停止秒数之间提交，倒计时回升超过开始秒数时重新等待。接近上限时可能提前免费调整预览，再按固定金额确认。"
+            if minimum else "助手模拟手动逐档加价，确认预览金额后提交。倒计时低于停止秒数或无法识别时暂停出价。")
 
     def changed(self, *_):
         self.availability()

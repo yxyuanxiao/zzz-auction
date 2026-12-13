@@ -7,7 +7,9 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
-from auction.bidding import DEFAULT_LOW_SAMPLE_BID, LOW_SAMPLE_BIDS
+from auction.bidding import (DEFAULT_FINAL_BID_MODE, DEFAULT_FINAL_STOP_SECONDS, DEFAULT_LOW_SAMPLE_BID,
+                             DEFAULT_MINIMUM_BID_SECONDS, DEFAULT_NORMAL_BID, DEFAULT_PUBLIC_STOP_SECONDS,
+                             LOW_SAMPLE_BIDS, check_final_options, check_normal_bid, check_public_stop)
 
 
 # IDs are shared with the interactive console and persisted in panel_settings.json.
@@ -44,6 +46,11 @@ class Settings:
     dark: bool = False
     compact: bool = False
     low_sample_bid: str = DEFAULT_LOW_SAMPLE_BID
+    final_bid_mode: str = DEFAULT_FINAL_BID_MODE
+    minimum_bid_seconds: int = DEFAULT_MINIMUM_BID_SECONDS
+    final_stop_seconds: int = DEFAULT_FINAL_STOP_SECONDS
+    public_stop_seconds: int = DEFAULT_PUBLIC_STOP_SECONDS
+    normal_bid: str = DEFAULT_NORMAL_BID
 
     def __post_init__(self):
         for flag in (self.play, self.record, self.topmost, self.dark, self.compact):
@@ -51,8 +58,11 @@ class Settings:
                 raise ValueError("自动操作、数据采集、窗口置顶和深色模式必须是开关值。")
         if self.room not in ("新贵场", "富豪场"):
             raise ValueError("场次请选择新贵场或富豪场。")
+        check_normal_bid(self.normal_bid)
         if type(self.low_sample_bid) is not str or self.low_sample_bid not in LOW_SAMPLE_BIDS:
             raise ValueError("低样本终拍请选择暂停、P10、P25 或 P50。")
+        check_final_options(self.final_bid_mode, self.minimum_bid_seconds, self.final_stop_seconds)
+        check_public_stop(self.public_stop_seconds)
         for key, (label, low, high) in _LIMITS.items():
             value = getattr(self, key)
             if type(value) is not int or not low <= value <= high:
@@ -63,7 +73,7 @@ class Settings:
         """Parse complete form values. Reject a misplaced thousands separator."""
         _check_keys(form)
         data = dict(form)
-        for key in _LIMITS:
+        for key in (*_LIMITS, "minimum_bid_seconds", "final_stop_seconds", "public_stop_seconds"):
             if isinstance(data[key], str):
                 value = data[key].strip().replace("，", ",")
                 if len(value) <= 16 and re.fullmatch(r"[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+", value):
@@ -76,9 +86,14 @@ class Settings:
             play=self.play, record=self.record, room=self.room, games=self.games,
             # Match also checks this budget for manual personal-clue recommendations.
             clue_budget=self.clue_budget,
+            normal_bid=self.normal_bid,
             low_sample_bid=self.low_sample_bid,
+            final_bid_mode=self.final_bid_mode,
+            minimum_bid_seconds=self.minimum_bid_seconds,
+            final_stop_seconds=self.final_stop_seconds,
             max_bid=self.max_bid if self.play else 0,
             public_bid_cap=self.public_bid_cap if self.play else 0,
+            public_stop_seconds=self.public_stop_seconds,
             auto_match=self.play and self.flow in (2, 3),
             convert_rewards=self.play and self.flow == 2,
         )
@@ -102,8 +117,15 @@ def load_settings(path):
         text = Path(path).read_text(encoding="utf-8-sig")
         data = json.loads(text, object_pairs_hook=_unique_keys)
         if isinstance(data, dict):
-            # Older panels persisted the same fields except for this strategy.
+            # Only fill fields absent in earlier releases. Reject a partial
+            # mode/threshold pair rather than starting with a different timer.
+            data.setdefault("normal_bid", Settings.normal_bid)
             data.setdefault("low_sample_bid", Settings.low_sample_bid)
+            data.setdefault("final_stop_seconds", Settings.final_stop_seconds)
+            data.setdefault("public_stop_seconds", Settings.public_stop_seconds)
+            if "final_bid_mode" not in data and "minimum_bid_seconds" not in data:
+                data.update(final_bid_mode=Settings.final_bid_mode,
+                            minimum_bid_seconds=Settings.minimum_bid_seconds)
         _check_keys(data)
         return Settings(**data)
     except FileNotFoundError:

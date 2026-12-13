@@ -6,6 +6,13 @@ import re
 import sys
 from pathlib import Path
 
+from .bid_rejection import rejection_state
+from .extremes import extreme_receipt
+from .large_raise import large_raise_enabled
+from .minimum_button import minimum_available
+from .rush_button import rush_available
+from .z_preview import mark_z_preview
+
 ROOT = Path(__file__).resolve().parents[1] / "references" / "auction-price-solver"
 # Pin only the parts of the external reader used below. Do not run its launcher.
 HASHES = {
@@ -128,6 +135,31 @@ def _retry_clue_amounts(im, reader, result):
             result["wallet"] = value
 
 
+def _red_final_seconds(im, reader):
+    """Read a single red countdown digit only when two current-frame views agree."""
+    import cv2
+    import numpy as np
+
+    roi = im[64:99, 622:656]
+    if roi.shape != (35, 34, 3):
+        return None
+    b, g, r = cv2.split(roi)
+    mask = (r > 150) & (cv2.subtract(r, cv2.max(b, g)) > 60)
+    y, x = np.nonzero(mask)
+    # A transition, clipped glyph or two digits must not grant additional time.
+    if (not len(x) or x.min() == 0 or x.max() == roi.shape[1]-1
+            or y.min() == 0 or y.max() == roi.shape[0]-1
+            or not 4 <= x.max()-x.min()+1 <= 21 or not 14 <= y.max()-y.min()+1 <= 26):
+        return None
+    text, confidence = reader.read(cv2.cvtColor(r, cv2.COLOR_GRAY2BGR))
+    if not confidence >= .90 or not re.fullmatch(r"[0-9]", text):
+        return None
+    check, confidence = reader.read(cv2.cvtColor(mask.astype(np.uint8)*255, cv2.COLOR_GRAY2BGR))
+    if confidence >= .90 and check == text:
+        return int(text)
+    return None
+
+
 def load_reader():
     for name, expected in HASHES.items():
         data = (ROOT / name).read_bytes()
@@ -182,6 +214,41 @@ def unobscured(module, image, rows, marks):
                 and cells.std(axis=1).min() >= .6)
 
 
+def _payout_state(im):
+    """Distinguish an empty payout strip from a completed three-seat receipt."""
+    import cv2
+    import numpy as np
+
+    seats = set()
+    payouts = 0
+    for x in (327, 417, 507):
+        # Two known palettes use orange/blue and yellow/cyan for seats
+        # 2 and 4. Require a substantial patch to reject edge pixels.
+        b, g, r = cv2.split(im[529:541, x-26:x+26])
+        counts = [np.count_nonzero(mask) for mask in (
+            (r > 155) & (g < 95) & (b < 90),
+            (r > 155) & (g > 100) & (b < 80),
+            (r > 150) & (b > 140) & (g < 110),
+            (b > 152) & (r < 104))]
+        if max(counts) >= 160:
+            seats.add(int(np.argmax(counts)))
+        elif max(counts) >= 30:
+            return "partial"
+        # A signed payout may be visible even when OCR cannot parse its
+        # digits. Require a line of red/green ink below EACH distinct badge.
+        _, g, r = cv2.split(im[544:571, x-44:x+44])
+        ink = cv2.absdiff(r, g) > 60
+        if ink.sum() >= 30:
+            if not (7 <= ink.any(axis=1).sum() <= 21 and ink.any(axis=0).sum() >= 6):
+                return "partial"
+            payouts += 1
+    if len(seats) == payouts == 3:
+        return "complete"
+    if not seats and not payouts:
+        return "empty"
+    return "partial"
+
+
 class ScreenReader:
     """Structured observations plus an optional, transient receipt crop."""
 
@@ -189,13 +256,21 @@ class ScreenReader:
         self.module, self.reader = load_reader()
         data = json.loads((ROOT / "auction-data-3.4.json").read_bytes())
         self.prices = {row["id"]: row["price"] for row in data["items"]}
-        self.receipts = 0
+        self._reset_receipt()
         self.collect_boards = False
         self.auto_match = self.public_bid = False
+        self._last_market = self._final_board = None
+
+    def _reset_receipt(self):
+        self.receipts = 0
+        self._invoice = None
+        self._reveal_board = None
+        self._revealing = False
 
     def reset_match(self):
         """Drop match observations while keeping the OCR session and templates."""
-        self.receipts = 0
+        self._reset_receipt()
+        self._last_market = self._final_board = None
         vision = self.reader
         vision.manual_roles = None
         vision.receipt_board = vision.receipt_candidate = None
@@ -227,26 +302,101 @@ class ScreenReader:
         rgb = image if image.mode == "RGB" else image.convert("RGB")
         return self.read_bgr(np.asarray(rgb)[:, :, ::-1])
 
+    def _settlement(self, im, result):
+        """Track the reveal separately from confirmation of the final invoice."""
+        import numpy as np
+
+        previous, revealing, invoice = self._reveal_board, self._revealing, self._invoice
+        self._reveal_board = self._invoice = None
+        self._revealing = False
+        # A valid first read is still pending while the upstream reader waits
+        # for a second matching result. Never replace it with a value-only read.
+        if not isinstance(im, np.ndarray) or im.shape != (800, 1280, 3):
+            return
+        if result.get("final_ready"):
+            # The own-only reader discards the winner's expense on a loss.
+            # Retain just the arithmetic-checked invoice for settlement audit.
+            value = result.get("total")
+            if not value or type(result.get("own_won")) is not bool:
+                return
+            if result["own_won"]:
+                expense, pnl = result.get("own_expense"), result.get("net")
+            else:
+                from evidence import receipt_signed
+                reader = self.reader.reader
+                expense = self.module.receipt_amount(reader, 255 - im[363:383, 441:541])
+                pnl = receipt_signed(reader, im[425:452, 350:482])
+            if value and expense and value - expense == pnl:
+                result["winner_cost"] = expense
+            return
+        if self.reader.receipt_candidate is not None:
+            return
+        state = _payout_state(im)
+        if state == "partial":
+            return
+        text, confidence = self.reader.reader.read(im[615:644, 605:675])
+        if text != "下一步" or confidence < .85:
+            return
+        if state == "empty":
+            # The normalized 12×10 outline is updated even while items move.
+            # Empty bottom rows alone are normal. Only a growing outline at the
+            # top of this same receipt permits a skip, never a static board.
+            board = self.reader.receipt_board
+            if board is None or board[7:].any():
+                return
+            self._reveal_board = board
+            if previous is not None and np.count_nonzero(previous & ~board) <= 1:
+                if not revealing and np.count_nonzero(board & ~previous) < 2:
+                    # Allow consecutive one-cell reveals to accumulate.
+                    self._reveal_board = previous
+                elif board[0].any():
+                    self._revealing = True
+                    result["reveal_pending"] = True
+            return
+        if not result.get("warehouse_visible") or self.receipts < 2:
+            return
+        # Only after all payouts are on screen can a stable winner's invoice
+        # substitute for unreadable payout digits. Do not infer our own return.
+        from evidence import receipt_signed
+        reader = self.reader.reader
+        value = self.module.receipt_amount(reader, 255 - im[363:383, 296:394])
+        expense = self.module.receipt_amount(reader, 255 - im[363:383, 441:541])
+        pnl = receipt_signed(reader, im[425:452, 350:482])
+        if value and expense and value % 50 == 0 and value - expense == pnl:
+            self._invoice = (value, expense, pnl)
+            if self._invoice == invoice:
+                result.update(total=value, final_ready=True, winner_cost=expense)
+
     def read_bgr(self, bgr):
         """Accept OpenCV frames directly, including pre-scaled 1280×720 frames."""
         import cv2
+        import numpy as np
         im = self.module.normalize(bgr)
         del bgr
-        r = self.reader.inspect(im) or {}
+        # The overlay obscures the auction header and its controls. Never
+        # use the prices behind it, even when the base reader sees a stage.
+        rejection = rejection_state(im, self.reader.reader)
+        if rejection is not None:
+            self._final_board = None
+            label = "线索出价过低" if self._last_market == "线索拍卖" else "终拍出价过低"
+            return {"stage": label, "reject_ack": rejection}
+        # Reuse only an identical 12x10 inventory, after two independent
+        # complete reads. Every bid, clock, role and button stays live.
+        cache, self._final_board = self._final_board, None
+        crop = im[190:662, 170:730] if isinstance(im, np.ndarray) else None
+        same = cache is not None and np.array_equal(crop, cache[0])
+        fast = same and cache[3]
+        r = (self.reader.inspect(im, saved_board=True) if fast else self.reader.inspect(im)) or {}
         stage = r.get("stage")
-        self.receipts = self.receipts + 1 if stage == "结算" else 0
-        if (stage == "结算" and not r.get("final_ready")
-                and self.receipts >= 3 and r.get("warehouse_visible")):
-            # A return to another seat can be unreadable. The winner's invoice
-            # can still establish value without guessing our own win or profit.
-            from evidence import receipt_signed
-            text, confidence = self.reader.reader.read(im[615:644, 605:675])
-            value = self.module.receipt_amount(self.reader.reader, 255 - im[363:383, 296:394])
-            expense = self.module.receipt_amount(self.reader.reader, 255 - im[363:383, 441:541])
-            pnl = receipt_signed(self.reader.reader, im[425:452, 350:482])
-            if (text == "下一步" and confidence >= .85 and value and expense
-                    and value % 50 == 0 and value - expense == pnl):
-                r.update(total=value, final_ready=True)
+        if stage in ("线索拍卖", "最终拍卖"):
+            self._last_market = stage
+        if fast and stage == "最终拍卖" and "roles" not in r and r.get("marks") is None:
+            self._final_board = cache
+        if stage == "结算":
+            self.receipts += 1
+            self._settlement(im, r)
+        elif self.receipts:
+            self._reset_receipt()
         if stage == "角色选择":
             # The name labels move with the scrollbar. A portrait can still be
             # visible when its name has scrolled outside the list's viewport.
@@ -260,6 +410,8 @@ class ScreenReader:
             r["roles"][0] = "叶瞬光"
         if stage in ("线索购买", "公共线索", "线索拍卖"):
             _retry_clue_amounts(im, self.reader.reader, r)
+            if r.get("turn") in (2, 3, 4) and r.get("fee"):
+                r["rush_available"] = rush_available(im, self.reader.reader)
         if stage == "最终拍卖" and r.get("wallet") is None:
             # The drawer can leave the final-auction title visible. Never
             # replace the saved pre-bid board with a partially occluded one.
@@ -290,11 +442,17 @@ class ScreenReader:
                         break
                 if own:
                     r["roles"] = [own]
-            # Only the actual confirm button can submit a bid. Never click a blind
-            # minimum-price button whose effect might race a concurrent bidder.
+            # These two controls submit independently. A stale fixed preview
+            # can disable confirmation while the dynamic price is still enabled.
             label, confidence = self.reader.reader.read(im[682:726, 1000:1198])
             r["confirm_bid"] = label == "确认出价" and confidence >= .90
             f = r["final"]
+            f["minimum_enabled"] = minimum_available(im, self.reader.reader)
+            f["large_raise_enabled"] = large_raise_enabled(im, self.reader.reader, f.get("step"))
+            if f.get("seconds") is None:
+                seconds = _red_final_seconds(im, self.reader.reader)
+                if seconds is not None:
+                    f["seconds"] = seconds
             if f.get("highest") is None:
                 # Tighter crop excludes the rank badge; only accept complete
                 # monetary-format strings on the expected price grid.
@@ -338,7 +496,11 @@ class ScreenReader:
                 if fields == {"轮廓", "品质"}})
         if stage:
             r["revealed_ids"], r["category_reveals"] = confirmed_effects(self.module, r)
+            clue = extreme_receipt(r)
+            if clue:
+                r["extreme_card"] = clue
         for offer in r.get("offers", ()):
+            mark_z_preview(offer)
             offer.pop("text", None)
         for m in marks:
             if m["id"] in self.prices:
@@ -346,12 +508,22 @@ class ScreenReader:
             if m.get("confirmed_dashed"):
                 m["confirmed_dashed"] = self.module.exposed_tile(im, m)
         keys = ("stage", "turn", "marks", "offers", "stats", "roles", "spent", "wallet", "fee",
-                "final", "total", "own_won", "net", "own_expense", "final_ready",
+                "final", "total", "own_won", "net", "own_expense", "winner_cost", "final_ready", "reveal_pending",
                 "selected", "available", "confirm", "confirm_bid", "shop_seconds",
                 "can_continue", "own_category_banner", "unobscured", "skill_categories",
-                "revealed_ids", "category_reveals")
+                "revealed_ids", "category_reveals", "extreme_card", "rush_available")
         frame = json.loads(json.dumps({k: r[k] for k in keys if k in r},
                                       default=lambda value: value.item()))
+        if stage == "最终拍卖" and crop is not None:
+            if self._final_board is not None:
+                frame["marks"] = [m.copy() for m in cache[1]]
+                frame["unobscured"] = cache[2]
+            elif frame.get("marks"):
+                stable = same and cache[1] == frame["marks"] and cache[2] == frame["unobscured"]
+                self._final_board = (cache[0] if same else crop.copy(),
+                                     [m.copy() for m in frame["marks"]], frame["unobscured"], stable)
+        else:
+            self._final_board = None
         if self.auto_match:
             from .navigation import navigation
             frame.update(navigation(im,self.reader,stage))

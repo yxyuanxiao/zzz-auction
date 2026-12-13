@@ -89,6 +89,19 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(list(self.folder.iterdir()), [])
         self.desk.click.assert_not_called()
 
+    def test_configured_normal_quantile_reaches_live_click_and_panel_row(self):
+        from panel_settings import Settings
+        self.args = Settings(play=True, record=False, max_bid=4000000, normal_bid="p37.5").to_args()
+        self.args.foreground_only = True
+        self.result.update(p25=1350000, p37_5=1650000, bid_cap=1250000)
+        events = self.simulate([final()]*4 + [self.end]*2)
+        self.desk.click.assert_called_once()
+        self.assertEqual(self.desk.click.call_args.args[1].cost, 1500000)
+        row = next(v for k,v in events if k == "row")
+        self.assertEqual((row["result"]["normal_bid"], row["result"]["bid_cap"]), ("p37.5", 1500000))
+        self.assertEqual(self.result["bid_cap"], 1250000)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
     def test_low_sample_final_preserves_warning_but_no_false_payment_pause(self):
         from auction.bidding import SAMPLE_WARNING
         self.result.update(warnings=[SAMPLE_WARNING], bid_cap=0, effective_samples=5,

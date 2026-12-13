@@ -25,9 +25,11 @@ from decimal import Decimal, InvalidOperation
 from tkinter import messagebox, ttk
 
 from auction import DATA, LOG, predict, record
+from auction.beta import Beta, summary as beta_summary
 from auction.boards import load_crop
 from auction.metadata import GRADES, GROUPS
-from panel_history import auto_events
+from auction.receipts import receipt_bids
+from panel_history import auto_events, calibrated_interval, calibration_note
 
 
 BG, CARD, FIELD, EDGE = "#14181c", "#20272c", "#2b343b", "#3c484f"
@@ -135,6 +137,10 @@ def recent_views(path):
             break
         if not rows or row.get('event')=='snapshot':
             rows.append(row)
+    if rows and rows[0].get("event") == "settlement":
+        price = max((price for row in rows for price in receipt_bids(row)), default=None)
+        if price:
+            rows[0]["confirmed_bid"] = price
     return rows
 
 
@@ -143,7 +149,7 @@ def view_name(row):
     turn = row['state'].get('round')
     name = '终拍' if turn==5 else f'第 {turn} 轮'
     stage = row.get('stage') or '快照'
-    if row.get('actual') is not None:
+    if row.get('event') == 'settlement' or row.get('actual') is not None:
         stage = '结算'
     n = len(row['result'].get('ranking') or [])
     return f"{stamp}    {name}  {stage}" + (f"  ·  {n} 张线索" if n else "")
@@ -327,7 +333,7 @@ class Panel:
         self.price.bind("<Button-1>", self.open_details)
         self.cap = label(r, color=MINT, size=24, bold=True, font=NUM)
         self.cap.pack(side="right")
-        self.band = label(card, color=QUIET, size=12)
+        self.band = label(card, color=QUIET, size=12, wraplength=415)
         self.band.pack(fill="x")
         self.pick = label(card, color=GOLD, size=13, bold=True, wraplength=415)
         self.pick.pack(fill="x", pady=(5, 0))
@@ -460,8 +466,8 @@ class Panel:
         entry(r, 5, self.cells).pack(side="left", padx=5, ipady=3)
         toggle(r, "确定", self.exact, self.changed).pack(side="left")
         entry(r, 9, self.spent).pack(side="right", ipady=3)
-        label(r, "线索支出  ").pack(side="right")
-        label(p, "未知留空。占格取消「确定」按下限，支出不含入场费。", QUIET, 12).pack(fill="x")
+        label(r, "累计投入  ").pack(side="right")
+        label(p, "占格未勾「确定」按下限。累计投入含线索费和抢拍费，留空按 0。", QUIET, 12).pack(fill="x")
         r = line(p, (10, 4))
         self.key = combo(r, [input_label(i) for i in FACT_INPUTS], 27)
         self.key.current(FACT_INPUTS.index(8002))
@@ -597,7 +603,9 @@ class Panel:
         popup.transient(self.root)
         popup.resizable(False,False)
         caption = f"结算箱值 {amount(row.get('actual'))}   ·   "
-        if board.get("status")=="complete":
+        if row.get("receipt_issue"):
+            caption = "箱值未核实   ·   揭晓画面可能不完整，仅供复查"
+        elif board.get("status")=="complete":
             caption += (f"{len(board['items'])} 件 / {board['occupied_cells']} 格"
                         f"   ·   已辨认名称 {board.get('identified',0)} 件")
         else:
@@ -911,9 +919,14 @@ class Panel:
             heading = "手填模式"
         subtitle = "历史估价" if historical else r.get("mode", "等待数据")
         self.mode.config(text=f"{heading}   /   {subtitle}", fg=color)
+        deductions = list(r.get("deductions") or [])
+        if r.get("beta"):
+            deductions.insert(0, beta_summary(r["beta"]))
+        interval = calibrated_interval(r)
+        if interval:
+            deductions.insert(0, calibration_note(interval))
         self.price.config(text=amount(r.get("mean")), fg=QUIET if historical else LIME,
-                          cursor="hand2" if r.get("deductions") else "")
-        deductions = r.get("deductions") or []
+                          cursor="hand2" if deductions else "")
         if deductions != self.deductions:
             self.deductions = deductions
             self.more.config(text=f"推断明细  {len(deductions)} ›" if deductions else "",
@@ -940,7 +953,13 @@ class Panel:
                     self.overlay = None
                     self.pages[self.tab].tkraise()
         self.cap.config(text="—" if historical else amount(r.get("bid_cap")))
-        band = f"区间  {amount(r.get('low'))} – {amount(r.get('high'))}     中位数  {amount(r.get('median'))}"
+        band = f"模拟 P10 – P90  {amount(r.get('low'))} – {amount(r.get('high'))}"
+        if interval:
+            band = (f"实战校准  {amount(interval['low'])} – {amount(interval['high'])}"
+                    f"    参考 {interval['matches']:,} 局\n{band}")
+        elif r.get("mode") == "算术锁价":
+            band = "算术锁价"
+        band += "     中位数  " + amount(r.get("median"))
         if r.get("ai") is not None:
             band += "    融合参考  " + amount(r["ai"])
         self.band.config(text=band)
@@ -984,7 +1003,7 @@ class Panel:
                     complete_cats=[c for c, v in self.cats.items() if v.get()],
                     complete_grades=[q for q, v in self.grades.items() if v.get()],
                     options=list(self.options), costs={str(i): self.cost(i) for i in self.options},
-                    spent=parse_number(self.spent.get(), "支出", optional=True) or 0,
+                    spent=parse_number(self.spent.get(), "累计投入", optional=True) or 0,
                     **({"group_facts": group_facts} if group_facts else {}))
 
     def calculate(self):
@@ -997,7 +1016,8 @@ class Panel:
         self.render()
         self.notify("正在估算整箱价值与候选线索…", MINT)
         self.calc.config(state="disabled")
-        self.future = self.pool.submit(predict, self.state)
+        beta = Beta.load(self.state["room"], self.state["agent"])
+        self.future = self.pool.submit(predict, self.state, beta=beta)
         self.root.after(50, self.check_result)
 
     def check_result(self):
@@ -1098,6 +1118,10 @@ class Panel:
                     detail += " · 无实图"
             if row.get("net") is not None:
                 detail += f"      净收益  {amount(row['net'])}"
+            if row.get("receipt_issue"):
+                detail = "箱值未核实 · 揭晓画面可能不完整"
+            if row.get("confirmed_bid"):
+                detail += f"    本人最高确认出价  {amount(row['confirmed_bid'])}"
         elif event == "action" or row.get("selected_clue"):
             name = "操作"
             detail = str(row.get("stage") or "操作记录")
@@ -1107,6 +1131,10 @@ class Panel:
                 detail += f"   线索 {row['selected_clue']}    费用 {amount(row.get('selected_cost'))}"
             elif row.get("submitted_bid") is not None:
                 detail += f"   {amount(row['submitted_bid'])}"
+            elif row.get("expected_bid") is not None:
+                detail += f"   预计 {amount(row['expected_bid'])}"
+            elif row.get("rejected_bid") is not None:
+                detail += f"   未生效 {amount(row['rejected_bid'])}"
             elif row.get("next_preview") is not None:
                 detail += f"   预览 {amount(row['next_preview'])}"
         else:

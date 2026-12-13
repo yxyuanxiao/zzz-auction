@@ -112,6 +112,25 @@ class RevealTests(unittest.TestCase):
                 category = {7004: "音像文件", 7005: "工业物资"}[clue]
                 self.assertEqual(frame.get("category_reveals"), {category: ["轮廓"]})
 
+    def test_exact_maximum_receipts_on_public_archive_frames(self):
+        folder = ROOT.parent / "ZenlessZoneZero-Auction" / "data" / "replays"
+        samples = [("9fec938011723565a00ac120", 36, 16007),
+                   ("9fec938011723565a00ac120", 40, None),  # leading bid only
+                   ("9fec938011723565a00ac120", 41, 15007),
+                   ("e80a99a9051ad0fd7c30755d", 11, 16006)]
+        for key, index, clue in samples:
+            path = folder / (key + ".zip")
+            if not is_zipfile(path):
+                self.skipTest("需要本地公开回放 ZIP")
+            with self.subTest(index=index), ZipFile(path) as archive:
+                replay = json.loads(archive.read("record.json"))["payload"]["replay"]
+                image_id = replay["frames"][index]["image"]["$jpeg"]
+                with Image.open(io.BytesIO(archive.read(f"images/{image_id}.jpg"))) as image:
+                    frame = self.reader.read(image)
+                self.assertEqual(frame.get("extreme_card"), clue)
+                self.assertNotIn("confirmed_text", frame)
+                self.assertFalse(any("text" in o for o in frame["offers"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,13 +107,27 @@ class RealScreenTests(unittest.TestCase):
         for path, expected in ((POSITIVE, ["收藏纪念"]), (AMBIGUOUS, [])):
             m = Match(dummy, lambda *a, **kw: None, room="富豪场")
             reader.reset_match()
-            for im, phase, _ in frames(path):
+            replay = frames(path)
+            for im, phase, _ in replay:
                 if phase == "purchase":
                     break
                 stable(m, reader.read(im))
             self.assertEqual(m.state["complete_cats"], expected)
             if path == POSITIVE:
                 self.assertEqual(len(m.state["items"]), 5)
+                self.assertNotIn("likely_complete_cats", m.state)
+                # The first round-2 frame still shows three sold cards
+                # from the prior turn over a partially obscured board.
+                for im, _, _ in replay:
+                    stable(m, reader.read(im))
+                    if m.turn == 2 and m.state.get("likely_complete_cats"):
+                        break
+                    if m.turn > 2:
+                        break
+                self.assertEqual(m.state["complete_cats"], expected)
+                self.assertEqual(m.state.get("likely_complete_cats"), ["音像文件"])
+            else:
+                self.assertEqual(m.state.get("likely_complete_cats"), ["日用服饰"])
         for i, (im, _, _) in enumerate(frames(AMBIGUOUS)):
             if i == 25:
                 marks = reader.read(im)["marks"]

@@ -1,6 +1,6 @@
 """No real clicks. The OCR responses and all auction states are synthetic."""
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from auction.metadata import CLUES
 from .public_bids import PublicBids, verify_quotes
@@ -24,12 +24,62 @@ def ranking(cost=2600, score=50000):
 
 
 class PublicBidTests(TestCase):
+    def test_only_next_price_matters_when_raising_or_switching(self):
+        b = PublicBids(8000, 50000, stop_seconds=2)
+        b.acknowledge(1,2,14001,2200)
+        f = dict(auction(), shop_seconds=2)
+        card = f["offers"][1]
+        card.update(bid=4400, cost=6600)
+        r = ranking()
+        r["ranking"].append(dict(id=14001, cost=6600, score=1))
+        self.assertEqual(b.choose(f,r,1),(2,14001,6600))
+        # A missing button can establish the rival price, never permission to click.
+        card.update(rival_verified=True, quote_verified=False, cost=None)
+        self.assertIsNone(b.choose(f,r,1))
+        self.assertIn("仍在预算内",b.note)
+        card.update(bid=6600)
+        self.assertIsNone(b.choose(dict(f, shop_seconds=1),r,1))
+        self.assertIn("不足 2 秒",b.note)
+        self.assertEqual(b.choose(f,r,1),(1,8205,2600))
+        self.assertIn("8,800",b.note)
+        self.assertIn("8,000",b.note)
+
+    def test_stop_seconds_and_invalid_clock(self):
+        for stop in (1, 2, 5, 60):
+            b = PublicBids(2600, 50000, stop_seconds=stop)
+            self.assertEqual(b.choose(dict(auction(),shop_seconds=stop),ranking(),1), (1,8205,2600))
+            for seconds in (stop-1, None, True, "4", 2.0):
+                self.assertIsNone(b.choose(dict(auction(),shop_seconds=seconds),ranking(),1))
+        for stop in (0, 61, True, 2.5, "2", None):
+            with self.assertRaises(ValueError):
+                PublicBids(2600, 50000, stop_seconds=stop)
+
+    def test_console_public_timer_is_independent_of_final(self):
+        import start_collect
+        with patch("builtins.print"), patch("start_collect.collect") as run, patch(
+                "builtins.input", side_effect=["2", "", "", "", "", "0", "8000", "0", "61", "2", "1"]):
+            start_collect.main()
+        args = run.call_args.args[0]
+        self.assertEqual((args.public_bid_cap, args.public_stop_seconds, args.final_stop_seconds), (8000, 2, 3))
+
     def test_first_choice_already_over_budget_uses_positive_runner_up(self):
-        b = PublicBids(5000,50000)
+        b = PublicBids(2200,50000)
         r = ranking()
         r["ranking"].append(dict(id=14001,cost=2200,score=100))
         self.assertEqual(b.choose(auction(),r,1),(2,14001,2200))
         self.assertFalse(b.attempts)
+
+    def test_wallet_limits_switch_without_disclosing_balance_in_note(self):
+        b = PublicBids(8000, 50000)
+        b.acknowledge(1, 1, 8205, 2600)
+        f = auction()
+        f["offers"][0].update(bid=5200, cost=7800)
+        r = ranking(7800)
+        r["ranking"].append(dict(id=14001, cost=2200, score=100))
+        for wallet, choice in ((6157, (2, 14001, 2200)), (2137, None)):
+            self.assertEqual(b.choose(dict(f, wallet=wallet), r, 1), choice)
+            self.assertIn("余额不足", b.note)
+            self.assertNotIn(str(wallet), b.note.replace(",", ""))
 
     def test_over_budget_selects_next_verified_positive_card(self):
         # Elite room. The highest score among alternatives is not a safe
@@ -67,9 +117,12 @@ class PublicBidTests(TestCase):
         self.assertIsNone(b.choose(f,r,1))
         old.update(bid=5200,cost=7800)
         self.assertEqual(b.choose(f,r,1),(1,8205,7800))
-        # At 10,400 the next quote fits, but there is no room for the extra tick.
+        # 10,400 is still affordable. Only a quote of 13,000 warrants switching.
         old.update(bid=7800,cost=10400)
         r["ranking"][0]["cost"] = 10400
+        self.assertEqual(b.choose(f,r,1),(1,8205,10400))
+        old.update(bid=10400,cost=13000)
+        r["ranking"][0]["cost"] = 13000
         self.assertEqual(b.choose(f,r,1),(2,14001,2200))
         for change in (dict(quote_verified=False),dict(cost=10401),dict(id=None),
                        dict(who=1),dict(bid=None),dict(id=14001),dict(bid_enabled=False)):
@@ -88,8 +141,9 @@ class PublicBidTests(TestCase):
             offers = list(f["offers"])
             offers[1] = dict(offers[1],**change)
             self.assertEqual(b.choose(dict(f,offers=offers),r,1),(3,8001,1400))
-        self.assertEqual(b.choose(dict(f,wallet=4000),r,1),(3,8001,1400))
-        self.assertIsNone(b.choose(dict(f,wallet=2799),r,1))
+        self.assertEqual(b.choose(dict(f,wallet=2200),r,1),(2,14001,2200))
+        self.assertEqual(b.choose(dict(f,wallet=2199),r,1),(3,8001,1400))
+        self.assertIsNone(b.choose(dict(f,wallet=1399),r,1))
         self.assertIsNone(b.choose(dict(f,shop_seconds=2),r,1))
         self.assertIsNone(b.choose(f,dict(r,warnings=["复核"]),1))
         r["ranking"][0]["reason"] = "可由其他线索推导"
@@ -116,18 +170,20 @@ class PublicBidTests(TestCase):
         self.assertIsNone(b.choose(f,r,1))
         self.assertEqual(b.choose(dict(auction(),turn=2),r,2),(1,8205,2600))
 
-    def test_per_card_cap_and_one_step_headroom(self):
+    def test_per_card_cap_and_balance_include_exact_next_quote(self):
         f = auction()
-        for cap in (0, 2599, 2600, 5199):
+        for cap in (0, 2599):
             self.assertIsNone(PublicBids(cap,50000).choose(f,ranking(),1))
-        policy = PublicBids(5200,50000)
-        self.assertEqual(policy.choose(f,ranking(),1), (1,8205,2600))
-        self.assertIsNone(policy.choose(dict(f,wallet=5199),ranking(),1))
-        self.assertIsNone(policy.choose(f,ranking(score=2600),1))
+        policy = PublicBids(2600,50000)
+        for score in (1, 2600, 50000):
+            self.assertEqual(policy.choose(dict(f,wallet=2600),ranking(score=score),1), (1,8205,2600))
+        self.assertIsNone(policy.choose(dict(f,wallet=2599),ranking(),1))
+        for score in (0, -1):
+            self.assertIsNone(policy.choose(f,ranking(score=score),1))
         self.assertIsNone(policy.choose(f,ranking(cost=5200),1))
         self.assertIsNone(PublicBids(20000,100000).choose(f,ranking(),1))
         f["offers"][0].update(cost=15000,bid=10000)
-        self.assertEqual(PublicBids(20000,100000).choose(f,ranking(15000),1), (1,8205,15000))
+        self.assertEqual(PublicBids(15000,100000).choose(f,ranking(15000),1), (1,8205,15000))
 
     def test_rejects_uncertain_or_unavailable_offers(self):
         b = PublicBids(100000,50000)
@@ -154,6 +210,8 @@ class PublicBidTests(TestCase):
         f = auction()
         r = ranking()
         r["ranking"].append(dict(id=14001,cost=2200,score=49900))
+        self.assertEqual(b.choose(f,r,1), (1,8205,2600))
+        r["ranking"][1]["score"] = 50000
         self.assertEqual(b.choose(f,r,1), (2,14001,2200))
         b.acknowledge(1,2,14001,2200)
         self.assertIsNone(b.choose(f,r,1))

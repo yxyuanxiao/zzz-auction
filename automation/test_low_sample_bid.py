@@ -33,7 +33,7 @@ class LowSampleTests(unittest.TestCase):
         self.assertEqual(normal["bid_cap"], 1000000)
         self.assertIsNone(stable(self.match(normal), final()))
 
-    def test_next_step_not_ceiling_and_submit_only_once(self):
+    def test_next_step_not_ceiling_and_follow_only_after_receipt(self):
         result = estimate()
         m = self.match(result)
         opening = final()
@@ -47,6 +47,12 @@ class LowSampleTests(unittest.TestCase):
         m.acknowledge(action)
         self.assertIsNone(stable(m, final()))
         self.assertIn("不重复", m.decision_note)
+        follow = final()
+        follow["final"].update(seats=[1], bids=[250000], left=action.bid_left-1)
+        self.assertEqual(stable(m, follow).cost, 1500000)
+        follow["final"].update(highest=1500000, preview=1750000)
+        self.assertIsNone(stable(m, follow))
+        self.assertIn("超出", m.decision_note)
 
     def test_other_strategies_and_controls(self):
         result = estimate()

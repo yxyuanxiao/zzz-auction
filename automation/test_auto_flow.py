@@ -35,16 +35,19 @@ class Identity(TestCase):
     def test_cli_requires_explicit_auto_options(self):
         with patch("sys.platform","win32"),patch("automation.__main__.collect") as collect:
             for options in (["--auto-match"],["--public-bid-cap","12000"],
+                            ["--public-stop-seconds","0"],["--public-stop-seconds","61"],
                             ["--play","--max-bid","0","--convert-rewards"],
                             ["--play","--max-bid","0","--public-bid-cap","-1"]):
                 with patch("sys.argv",["automation",*options]),redirect_stderr(StringIO()),self.assertRaises(SystemExit):
                     main()
             collect.assert_not_called()
             with patch("sys.argv",["automation","--play","--max-bid","4000000","--auto-match",
-                                   "--convert-rewards","--games","0","--public-bid-cap","18000"]):
+                                   "--convert-rewards","--games","0","--public-bid-cap","18000",
+                                   "--public-stop-seconds","2"]):
                 main()
             args = collect.call_args.args[0]
             self.assertEqual((args.games,args.public_bid_cap,args.max_bid),(0,18000,4000000))
+            self.assertEqual(args.public_stop_seconds,2)
             self.assertTrue(args.auto_match and args.convert_rewards)
 
     def test_signals_can_stabilize_independently_but_actions_still_need_stable_frame(self):
@@ -225,6 +228,18 @@ class AutoFlow(TestCase):
         frames = [purchase()]*2+[auction()]*2+[changed]+[END]*2
         self.assertEqual(self.run_flow(frames+[CONVERT]*3+[dict(END,total=1240000)]),[])
 
+    def test_public_stop_is_independent_and_checked_at_click(self):
+        self.args.games = 1
+        self.args.public_bid_cap = 2600
+        self.args.public_stop_seconds = 2
+        self.args.final_stop_seconds = 6
+        boundary = dict(auction(),shop_seconds=2)
+        for seconds, expected in ((2, ["线索竞价","结算下一步"]), (1, ["结算下一步"]), (None, ["结算下一步"])):
+            with self.subTest(seconds=seconds):
+                self.desk.reset_mock()
+                frames = [purchase()]*2 + [boundary]*2 + [dict(boundary,shop_seconds=seconds)]
+                self.assertEqual(self.run_flow(frames + [END]*5 + [LOBBY]*2),expected)
+
     def test_warning_pauses_payments_once_and_recovers_on_fresh_estimate(self):
         def predict(state):
             if state["round"] == 2:
@@ -268,7 +283,7 @@ class AutoFlow(TestCase):
         outbid["offers"][0].update(bid=5200,cost=7800)
         raised = auction()
         raised["offers"][0].update(bid=5200,cost=7800)
-        raised["offers"][1].update(bid=2200,cost=4400)
+        raised["offers"][1].update(bid=4400,cost=6600)
         # Slot two becomes unaffordable on the third, pre-click read. The
         # cheaper slot three must receive two new reads and its own recheck.
         frames = [purchase()]*2+[auction()]*3+[outbid]*2+[raised]*4+[END]*5+[LOBBY]*2

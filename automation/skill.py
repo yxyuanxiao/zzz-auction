@@ -1,6 +1,7 @@
 """Conservative evidence for 1P 叶瞬光. No values from the settlement board."""
 
 CATEGORIES = frozenset(("战术装备", "工业物资", "珠宝饰品", "音像文件", "收藏纪念", "日用服饰"))
+GRADES = tuple("CBASZ")
 
 
 def partial_cells(marks, items):
@@ -15,7 +16,7 @@ def partial_cells(marks, items):
         if x not in range(1, 13) or y not in range(1, 11) or (x, y) in occupied:
             continue
         attrs = {}
-        if mark.get("q") in tuple("CBASZ"):
+        if mark.get("q") in GRADES:
             attrs["q"] = mark["q"]
         if mark.get("cat") in CATEGORIES:
             attrs["cat"] = mark["cat"]
@@ -41,10 +42,82 @@ class SkillEvidence:
         self.counts = {}
         self.locks = {}
         self.rejected = set()
+        # A skill animation can cover the same board for several frames.
+        # Keep the first *turn* of each graded reveal, not its latest frame.
+        self._first_seen = {}
+        self._board_turns = set()
+        self._closed_turns = set()
+        self._likely = {}
 
     def reject(self, cat):
         self.locks.pop(cat, None)
         self.rejected.add(cat)
+        self._likely.pop(cat, None)
+
+    def soft_categories(self, frame, turn, items, partial, fresh, complete):
+        """Weak evidence for fewer *hidden* members, never a hard lock.
+
+        Called after observe() on the raw, double-checked board. An unnamed
+        solid may itself belong to the group, so never infer a count here.
+        """
+        visible = {cat: positions(items, cat) for cat in CATEGORIES}
+        dashed = {m.get("cat") for m in partial}
+        marks = frame.get("marks") or []
+        dashed.update(m.get("cat") for m in marks if m.get("confirmed_dashed") or m.get("dashed"))
+        excluded = self.rejected | set(complete) | self.locks.keys() | dashed
+        for cat, named in list(self._likely.items()):
+            if (cat in excluded or self.counts.get(cat, len(named)) != len(named)
+                    or (fresh and visible[cat] != named)
+                    or (not fresh and positions(marks, cat) - named)):
+                del self._likely[cat]
+
+        if turn not in (1, 2, 3):
+            return sorted(self._likely)
+        if fresh:
+            self._board_turns.add(turn)
+            for cat, members in visible.items():
+                for p in members:
+                    if p[-1] in GRADES:
+                        self._first_seen.setdefault((cat, p[:4]), turn)
+
+        # The first 30s frame can still show the previous turn's three
+        # sold cards over a stale board. Wait for an actual new board.
+        seconds = frame.get("shop_seconds")
+        if frame["stage"] == "线索购买" and seconds == 30 and turn not in self._board_turns:
+            return sorted(self._likely)
+
+        # A receipt or a completed purchase contaminates all later frames
+        # in this turn, even when the receipt itself has disappeared.
+        offers = frame.get("offers") or []
+        if (frame["stage"] in ("公共线索", "线索拍卖", "最终拍卖")
+                or any(frame.get(k) for k in ("revealed_ids", "category_reveals",
+                                             "extreme_card", "confirmed_clues"))
+                or any(o.get("obtained") or o.get("remaining_purchases") == 0 for o in offers)):
+            self._closed_turns.add(turn)
+        if (not fresh or turn in self._closed_turns or frame["stage"] != "线索购买"
+                or (turn > 1 and turn - 1 not in self._board_turns)
+                or (turn == 1 and frame.get("spent") != 0)
+                or (frame.get("roles") or [""])[0] != "叶瞬光"
+                or not frame.get("unobscured") or frame.get("own_category_banner")
+                or frame.get("stats") or not isinstance(seconds, (int, float))
+                or not 22 <= seconds <= 30
+                or len(offers) != 3 or any(o.get("remaining_purchases") != 1 for o in offers)):
+            return sorted(self._likely)
+
+        # Count only newly named and graded solids. Other evidence can
+        # arrive alongside the skill, so discard ambiguous clusters.
+        clusters = [cat for cat, members in visible.items()
+                    if sum(self._first_seen.get((cat, p[:4])) == turn
+                           for p in members if p[-1] in GRADES) >= 2]
+        if clusters:
+            self._closed_turns.add(turn)
+        if len(clusters) == 1:
+            cat = clusters[0]
+            named = visible[cat]
+            if (cat not in excluded and all(p[-1] in GRADES for p in named)
+                    and self.counts.get(cat, len(named)) == len(named)):
+                self._likely[cat] = named
+        return sorted(self._likely)
 
     def observe(self, frame, items, partial):
         stage = frame["stage"]

@@ -87,6 +87,23 @@ class PanelTests(unittest.TestCase):
         self.assertIn(panel.title(8002), view.log_ranks.get(0))
         self.assertIn(panel.title(8002), view.pick["text"])
 
+    def test_manual_calibrated_interval_keeps_original_quantiles_and_deductions(self):
+        view = self.viewer()
+        view.show(0)
+        view.result = dict(mean=2100000, median=2000000, low=1700000, high=2600000, bid_cap=1500000,
+                           deductions=["已有推断"], mode="约束采样",
+                           calibrated_interval=dict(low=1300000, high=3000000, margin=400000, matches=42))
+        view.render()
+        self.assertIn("实战校准  1,300,000 – 3,000,000", view.band["text"])
+        self.assertIn("模拟 P10 – P90  1,700,000 – 2,600,000", view.band["text"])
+        self.assertIn("参考 42 局", view.notes.get("1.0", "end"))
+        self.assertEqual(view.result["deductions"], ["已有推断"])
+        self.assertEqual(view.cap["text"], "1,500,000")
+        del view.result["calibrated_interval"]
+        view.render()
+        self.assertNotIn("实战校准", view.band["text"])
+        self.assertEqual(view.deductions, ["已有推断"])
+
     def test_receipt_image_only_for_settlement(self):
         from auction.boards import save_crop
         from tests.test_boards import png

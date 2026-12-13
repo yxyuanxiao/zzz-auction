@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from panel_history import auto_events, recent_matches, summarize
 
@@ -72,6 +73,48 @@ class PanelHistoryTests(unittest.TestCase):
         self.assertEqual(rows[:3], [event("long", 2), event("long", 3, stage="公共线索"),
                                     event("long", 4, turn=2)])
         self.assertEqual([r["seq"] for r in rows[3:]], list(range(33, 90)))
+
+    def test_highest_confirmed_bid_survives_lost_seat_and_snapshot_trimming(self):
+        def final(mid, minute, price=None, **kw):
+            return event(mid, minute, stage="最终拍卖", state=dict(round=5, room=50000),
+                         final=dict(highest=3000000, step=250000, preview=3250000),
+                         confirmed_bid=price, **kw)
+
+        self.write(final("a", 1, 1250000), final("a", 2, 2500000),
+                   final("a", 3, 2750000, event="action", submitted_bid=3250000),
+                   final("b", 4, bid=1500000),
+                   *(final("a", 5) for _ in range(70)),
+                   final("a", 6, actual=2000000, expense=2900000),
+                   final("b", 7, actual=1800000, bid=1500000, expense=2000000),
+                   final("c", 8, 750000), final("c", 9, 1000000, actual=2100000),
+                   final("d", 10, 500000))
+        before = self.log.read_bytes()
+        d, c, b, a = recent_matches(self.log)
+        self.assertIsNone(d["settlement"])
+        self.assertEqual(d["confirmed_bid"], 500000)
+        self.assertEqual(c["settlement"]["confirmed_bid"], 1000000)
+        self.assertIsNone(b["settlement"].get("confirmed_bid"))
+        self.assertEqual(a["settlement"]["confirmed_bid"], 2500000)
+        self.assertEqual(a["confirmed_bid"], 2500000)
+        self.assertEqual(a["confirmed_bids"], [1250000, 2500000])
+        self.assertFalse(any(r["confirmed_bid"] for r in a["snapshots"]))
+        self.assertEqual(self.log.read_bytes(), before)
+
+    def test_suspect_receipt_keeps_crop_but_does_not_count(self):
+        reason = "结算棋盘未展示完整"
+        board = dict(image="saved.png")
+        self.write(event("a", 1), event("a", 2, actual=2000, won=True, net=800, expense=1200,
+                                       settlement_board=board))
+        with patch("panel_history.receipt_issue", return_value=reason):
+            rows = list(auto_events(self.log))
+            game, = recent_matches(self.log)
+        self.assertEqual(rows[0], game["settlement"])
+        self.assertEqual(rows[0]["receipt_issue"], reason)
+        self.assertEqual(rows[0]["settlement_board"], board)
+        for key in ("actual", "won", "net", "expense"):
+            self.assertIsNone(rows[0][key])
+        self.assertNotIn("receipt_issue", rows[1])
+        self.assertEqual(summarize([game]), summarize([]))
 
     def test_independent_counts_and_missing_values(self):
         self.write(event("a", 1), event("a", 2, actual=2000, won=False, net=200),

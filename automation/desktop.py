@@ -323,7 +323,7 @@ class Desktop:
         if not (left < x < right and top < y < bottom):
             self.note = "点击位置超出游戏客户区"
             return False
-        max_age = .6 if action.name == "线索竞价" else 1.25
+        max_age = .6 if action.name in ("线索竞价", "最低出价", "关闭撞价提示") else 1.25
 
         def safe():
             if self.abort.is_set() or u.GetAsyncKeyState(0x77) & 0x8000:
