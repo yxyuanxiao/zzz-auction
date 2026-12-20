@@ -100,6 +100,20 @@ class OpponentBetaTests(TestCase):
             self.assertEqual(predict(dict(self.s, room=100000), self.r)["status"], "unavailable")
         self.assertEqual(predict(dict(self.s, room=0), self.r)["status"], "unavailable")
 
+    def test_price_scenario_is_separate_from_a_forecast_or_our_own_quote(self):
+        s = dict(self.s, round=5, spent=10000)
+        f = dict(step=250000, highest=4000000, leading=False)
+        r = dict(self.r, high=4200000)
+        with patch("auction.opponent_beta.market", return_value=self.model):
+            o = predict(s, r, final=f)
+            self.assertIsNone(o["rival_bid"])
+            self.assertNotIn("pass_dividend", o)
+            self.assertEqual(o["at_quote"], dict(net=202500, high_net=-60000, break_even_bid=3250000))
+            for change in [dict(leading=True), dict(leading=None), dict(step=500000)]:
+                self.assertNotIn("at_quote", predict(s, r, final=dict(f, **change)))
+            self.assertNotIn("at_quote", predict(s, dict(r, warnings=["线索冲突"]), final=f))
+            self.assertNotIn("at_quote", predict(dict(s, spent=None), r, final=f))
+
     def test_reference_models_separate_rooms_and_match_rush_rates(self):
         for room, value, cap, scope in ((50000, 3_000_000, 2_000_000, "phase"),
                                         (100000, 6_000_000, 4_600_000, "round")):

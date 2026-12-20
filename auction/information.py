@@ -9,6 +9,7 @@ from .card_order import order_key, reveal
 from .card_value import Draws, projected_total
 from .catalog import A, C, Q, V, MASK, SHAPE, CATS, GROUPS, CLUES, ROOMS, prior
 from .redundancy import ALL, OUTLINES, Redundancy, label
+from .ye_skill import SkillPlan
 
 
 @lru_cache(None)
@@ -69,7 +70,7 @@ def gain(x, y):
     return draws.gain(np.asarray(x)[draws.indices])
 
 
-def category_gain(key, room, board, y, evidence):
+def category_gain(key, room, board, y, evidence, plan=None):
     """Average over possible category draws. A known outcome contributes zero."""
     values = V if key==5004 else proxies(room,('品质','品类'))
     required = {'full'} if key==5004 else {'quality','category'}
@@ -77,14 +78,27 @@ def category_gain(key, room, board, y, evidence):
     for cat in CATS:
         if not required <= (evidence.data[cat].keys() | evidence.data[ALL].keys()):
             signals[cat] = (MASK[cat][board]*values[board]).sum(1)
+    cache = {(): 0}
+    def benefit(group):
+        if group not in cache:
+            cache[group] = gain(sum(signals[c] for c in group), y)
+        return cache[group]
+
     gains = []
     for group in combinations(CATS,2 if key==5002 else 1):
-        new = [signals[c] for c in group if c in signals]
-        gains.append(gain(sum(new),y) if new else 0)
+        new = tuple(c for c in group if c in signals)
+        current = benefit(new)
+        if plan and key != 5004 and current:
+            # Both paid categories face the SAME future skill draws. Keep
+            # the other category's value when just one overlaps. A coarser
+            # answer cannot improve on the original because of binning noise.
+            current = sum(p * min(current, benefit(tuple(c for c in new if c not in covered)))
+                          for covered, p in plan.scenarios.items())
+        gains.append(current)
     return round(sum(gains)/len(gains))
 
 
-def _random_gain(e, board, draws, val, count, fields):
+def _random_gain(e, board, draws, val, count, fields, plan=None):
     """Uniform subsets without replacement. Balance inclusion across items.
 
     For k=1 integrate over every item. For larger k take cyclic windows of
@@ -101,8 +115,11 @@ def _random_gain(e, board, draws, val, count, fields):
                               and all(np.ptp(attributes[f][pool]) == 0 for f in fields))):
             signal[:,i] = 0.
     scale = np.maximum(1,n[:,None])
+    retained = 1.
+    if plan and '单价' not in fields:
+        retained -= plan.item_overlap(board, present & (signal != 0), draws.mass, n)
     if count == 1:
-        return draws.gain(signal, (present & (signal != 0)) / scale)
+        return round(retained * draws.gain(signal, (present & (signal != 0)) / scale))
     rng = np.random.default_rng(734)
     permutation = np.argsort(rng.random(board.shape) + ~present, axis=1)
     shuffled = np.take_along_axis(signal, permutation, axis=1)
@@ -111,15 +128,18 @@ def _random_gain(e, board, draws, val, count, fields):
     for k in range(2, min(count,board.shape[1])+1):
         col = (slots + k-1) % scale
         answer += np.take_along_axis(shuffled,col,axis=1) * (n >= k)[:,None]
-    return draws.gain(answer, ((slots < n[:,None]) & (answer != 0)) / scale)
+    return round(retained * draws.gain(answer, ((slots < n[:,None]) & (answer != 0)) / scale))
 
 
-def reveal_gain(key, room, board, draws, e):
+def reveal_gain(key, room, board, draws, e, plan=None):
     if key in OUTLINES:
         group = OUTLINES[key]
         field = '品质' if key < 7000 else '品类'
         val = proxies(room, ('轮廓', field))
-        return draws.gain((MASK[group][board] * val[board]).sum(1))
+        value = draws.gain((MASK[group][board] * val[board]).sum(1))
+        if plan and group in CATS:
+            return round(value * (1 - plan.overlap[group]))
+        return value
     if key in (1001,1002):
         val = proxies(room, ('轮廓',) if key==1001 else ('品质',))
         return draws.gain(val[board].sum(1))
@@ -131,7 +151,7 @@ def reveal_gain(key, room, board, draws, e):
     else:
         val = proxies(room, tuple(sorted(fields)))
     if family == 'random':
-        return _random_gain(e,board,draws,val,count,fields)
+        return _random_gain(e,board,draws,val,count,fields,plan)
     # The participant does not get to pick a favourable tie. Integrate
     # over all tied items and keep each source board's combined mass at one.
     peak = Q if key in (8106,8401,14001,14002) else (V if key >= 16000 else A)
@@ -144,6 +164,11 @@ def rank(state,e,board,y,room,*,scoring=None):
     if not state.get('options'):
         return []
     evidence = Redundancy(state,e)
+    plan = None
+    if (state.get('agent', '叶瞬光') == '叶瞬光' and state.get('round', 1) <= 4
+            and (state.get('round', 1) < 3 or state.get('likely_complete_cats')
+                 or state.get('skill_categories'))):
+        plan = SkillPlan(e)
     rows = []
     varied = bool(np.ptp(y))
     if varied:
@@ -166,15 +191,20 @@ def rank(state,e,board,y,room,*,scoring=None):
                 answer,note = numeric(key,e,evidence,board,draws,totals)
                 benefit = draws.gain(answer)
             elif key in (5001,5002,5004):
-                benefit = category_gain(key,room,board,draws,evidence)
+                benefit = category_gain(key,room,board,draws,evidence,plan)
             elif key in (8106,8401,8402) and key in e.known:
                 note = '并列时可能抽到另一件，当前估价仅使用首次读数'
             else:
-                benefit = reveal_gain(key,room,board,draws,e)
+                benefit = reveal_gain(key,room,board,draws,e,plan)
         preview = {5001:'随机 1 种品类的品质',5002:'随机 2 种品类的品质',
                    5004:'随机 1 种品类的完整信息'}.get(key,card['preview'])
         row = dict(id=key,text=preview,gain=benefit,cost=cost,
                    score=benefit-cost, redundant=bool(reason),reason=reason)
+        if plan and varied and not reason:
+            tag, detail = plan.explain(key, evidence)
+            if tag:
+                row['skill'] = tag
+                note = '。'.join(filter(None, (note, detail)))
         if note:
             row['basis'] = note
         rows.append(row)

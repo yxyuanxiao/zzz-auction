@@ -153,9 +153,14 @@ def predict(state, result, evidence, board, parts, models):
         if np.any(np.diff(options) > 1):
             count["options"] = options.tolist()
     if value is missing and vlow <= vhigh:
-        value = _head(x, models.get("hidden_value", {}), vbase, vlow, vhigh)
+        # A collapsed or conflicting posterior is a poor anchor for a
+        # price residual. Keep the mathematical split available as a guide.
+        model = {} if result.get("warnings") else models.get("hidden_value", {})
+        value = _head(x, model, vbase, vlow, vhigh)
         value["cap"] = value_cap
         value["estimate"] = min(value["estimate"], value_cap) if count["estimate"] else 0
+        if result.get("warnings"):
+            value["math_warning"] = True
     if result.get("warnings"):
         for head in (count, value):
             if head["status"] in ("ok", "limited"):

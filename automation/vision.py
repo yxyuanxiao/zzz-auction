@@ -257,6 +257,8 @@ def _payout_state(im):
 class ScreenReader:
     """Structured observations plus an optional, transient receipt crop."""
 
+    opening_probe = None
+
     def __init__(self):
         self.module, self.reader = load_reader()
         data = json.loads((ROOT / "auction-data-3.4.json").read_bytes())
@@ -385,6 +387,10 @@ class ScreenReader:
             self._final_board = None
             label = "线索出价过低" if self._last_market == "线索拍卖" else "终拍出价过低"
             return {"stage": label, "reject_ack": rejection}
+        if self.opening_probe is not None:
+            menu = self.opening_probe(im, self.module, self.reader)
+            if menu:
+                return menu
         # Reuse only an identical 12x10 inventory, after two independent
         # complete reads. Every bid, clock, role and button stays live.
         cache, self._final_board = self._final_board, None

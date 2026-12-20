@@ -54,6 +54,11 @@ class SkillEvidence:
         self.rejected.add(cat)
         self._likely.pop(cat, None)
 
+    def confirmed_draws(self, turn):
+        """Keep role receipts and confirmed opening history apart from shop reveals."""
+        named = (self.receipts | self.locks.keys()) - self.rejected
+        return sorted(named) if len(named) <= min(turn, 3) else []
+
     def soft_categories(self, frame, turn, items, partial, fresh, complete):
         """Weak evidence for fewer *hidden* members, never a hard lock.
 

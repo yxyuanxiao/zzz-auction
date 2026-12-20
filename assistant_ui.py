@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QMessageBox, QSizeGrip, QVB
 
 from auction.metadata import LOG
 from panel_live import LivePage
-from panel_form import Preferences
+from panel_form import Preferences, agent_picker
 from panel_history import recent_matches
 from panel_runner import Runner
 from panel_settings import FLOWS, Settings, load_settings, save_settings
@@ -82,9 +82,9 @@ class Assistant(QWidget, Views):
         self.f8.activated.connect(self.stop)
 
     def reset_view(self):
-        self.snap = self.end = self.live_rush = None
+        self.snap = self.end = self.live_rush = self.public_preview = None
         self.reading_ready = True
-        self.status = self.advice = self.decision = self.game = ""
+        self.status = self.advice = self.decision = self.game = self.opening = ""
 
     def header(self):
         h = Handle()
@@ -321,6 +321,8 @@ class Assistant(QWidget, Views):
     def configuration(self, page):
         s = self.settings
         stack = page.card(self.title("本局配置"), button("调整设置", lambda: self.go(2), glyph="settings", color=self.c["muted"]))
+        picker = agent_picker(stack, self)
+        picker.activated.connect(lambda _: self.select_agent(picker.currentData()))
         price = "3,000" if s.room == "新贵场" else "6,000"
         stack.addLayout(row(self.tip("个人线索预算"), None,
                             self.text(f"{money(s.clue_budget)} / 局   ·   {price} / 张", bold=True, wrap=False)))
@@ -339,6 +341,11 @@ class Assistant(QWidget, Views):
         else:
             stack.addWidget(self.tip("手动模式只给建议，不点击。"
                                      + ("结算时请将鼠标移出棋盘。" if s.record else "本次读数仅在内存显示。")))
+
+    def select_agent(self, agent):
+        if not self.busy and agent != self.settings.agent:
+            self.update_settings(replace(self.settings, agent=agent))
+            self.render(keep_scroll=True)
 
     def live_tools(self, page):
         tools = row()
@@ -367,15 +374,17 @@ class Assistant(QWidget, Views):
             stage = "运行中断" if self.failure else "已结束"
         tag = self.badge(stage, "good", "mild") if self.busy and not self.stopping else self.badge(stage)
         stack = page.card(self.badge(stage, "bad", "warn") if self.failure else tag,
-                          self.tip(f"叶瞬光   /   {s.room}"))
+                          self.tip(f"{s.agent}   /   {s.room}"))
         if self.status:
             stack.addWidget(self.text(self.status, "bad" if self.failure else "ink", 14 if self.small else 16, True))
+            if self.busy and not self.stopping and not self.snap and self.opening:
+                stack.addWidget(self.text(self.opening, "blue", 14, True))
         elif self.busy:
             stack.addWidget(self.title("等待核验游戏画面"))
         else:
             stack.addWidget(self.text("准备好后，启动自动操作" if s.play else "准备好后，点击「开始读屏」", "ink", 19, True))
-            stack.addWidget(self.text("请在选场页选好叶瞬光和场次，启动后切回游戏。" if s.play and s.flow != 1
-                                      else "选好叶瞬光后手动匹配。进入对局，估价与线索推荐会自动更新。", "muted"))
+            stack.addWidget(self.text(f"请在选场页选好{s.agent}和场次，启动后切回游戏。" if s.play and s.flow != 1
+                                      else f"选好{s.agent}后手动匹配。进入对局，估价与线索推荐会自动更新。", "muted"))
         if self.small:
             if self.end and self.snap:
                 stack.addWidget(self.title("结算箱值   " + money(self.end.get("actual"))))
@@ -474,8 +483,8 @@ class Assistant(QWidget, Views):
             self.render()
 
     def _display_state(self):
-        return (self.busy, self.game, self.status, self.advice, self.decision, self.live_rush,
-                self.reading_ready, self.failure, id(self.snap), id(self.end))
+        return (self.busy, self.game, self.status, self.advice, self.decision, self.live_rush, self.public_preview,
+                self.reading_ready, self.opening, self.failure, id(self.snap), id(self.end))
 
     def poll(self):
         events = self.runner.poll()
@@ -492,6 +501,11 @@ class Assistant(QWidget, Views):
             elif kind == "status":
                 if not self.stopping:
                     self.status = value
+                    if "线索购买" not in value:
+                        self.opening = ""
+                    if self.public_preview and ("线索拍卖" not in value
+                                                or f"第 {self.public_preview['turn']} 轮" not in value):
+                        self.public_preview = None
                     if self.snap and not self.is_current():
                         self.advice = self.decision = ""
                         self.live_rush = None
@@ -502,7 +516,8 @@ class Assistant(QWidget, Views):
                     if (value.get("match_id"), value.get("stage"), value["state"].get("round")) != (
                             old.get("match_id"),old.get("stage"),old.get("state",{}).get("round")):
                         self.decision = self.advice = ""
-                        self.live_rush = None
+                        self.opening = ""
+                        self.live_rush = self.public_preview = None
                         reset = reset or not old or old.get("match_id") != value.get("match_id")
                     self.snap, self.end = value, None
                     self.reading_ready = True
@@ -510,23 +525,28 @@ class Assistant(QWidget, Views):
                     if self.snap and value.get("match_id") == self.snap.get("match_id"):
                         self.end = value
                         self.advice = self.decision = ""
-                        self.live_rush = None
+                        self.live_rush = self.public_preview = None
                         reset = True
             elif kind == "ready":
                 self.reading_ready = value
                 if not value:
                     self.advice = ""
-                    self.live_rush = None
+                    self.live_rush = self.public_preview = None
             elif kind == "decision":
                 self.decision = value
             elif kind == "rush":
                 self.live_rush = value
+            elif kind == "public_preview":
+                self.public_preview = value
+            elif kind == "opening":
+                self.opening = value
             elif kind == "advice":
                 self.advice = value
             elif kind == "error":
                 self.failure = True
             elif kind == "done":
                 self.busy = self.stopping = False
+                self.public_preview = None
                 self.status = value
                 self.tab = 0
                 reset = True
@@ -534,6 +554,11 @@ class Assistant(QWidget, Views):
                 if not self.messages or self.messages[-1][1] != value:
                     self.messages.append((datetime.now().strftime("%H:%M:%S"), value))
                     logged = True
+        fast = "线索拍卖" in self.status or ("线索购买" in self.status and
+                                          (not self.snap or self.snap["state"].get("round") == 1))
+        interval = 40 if self.busy and fast else 100
+        if self.timer.interval() != interval:
+            self.timer.setInterval(interval)
         if self.closing and not self.runner.running:
             self.close()
         elif self.tab == 3 and logged:

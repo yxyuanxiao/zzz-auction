@@ -50,6 +50,9 @@ def _conflicts(board, state, actual):
     known = state.get('known',{})
     if known.get('cells',board['occupied_cells'])!=board['occupied_cells']:
         yield '与已知总格数冲突'
+    minimum = known.get('min_cells', 0)
+    if type(minimum) is not int or not 0 <= minimum <= board['occupied_cells']:
+        yield '与拍前占格下界冲突'
     if known.get('8201',len(items))!=len(items):
         yield '与已知总件数冲突'
     boxes = {geometry(m):m for m in items}

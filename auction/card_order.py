@@ -21,3 +21,26 @@ def reveal(key):
 def order_key(score, cost, clue):
     _, n, fields = reveal(clue)
     return -score, cost, -n * len(fields), clue
+
+
+def reprice(previous, result, state):
+    """Reuse a complete math ranking only when the sole change is the prices."""
+    costs = state["costs"]
+    if (not result or not previous or not result.get("engine", "").startswith("math-")
+            or dict(previous, costs=costs) != state):
+        return
+    # information.rank computes gains jointly for this exact set of offers.
+    # Never borrow a displayed preview or mutate an earlier training row.
+    ranking = []
+    for row in result.get("ranking", ()):
+        key = str(row["id"])
+        cost, gain = costs.get(key), row.get("gain")
+        if (type(cost) is not int or cost <= 0 or type(gain) is not int
+                or row.get("cost") != previous["costs"].get(key)
+                or type(row.get("cost")) is not int or row.get("score") != gain - row["cost"]):
+            return
+        ranking.append(dict(row, cost=cost, score=gain-cost))
+    if not ranking or len(ranking) != len(costs) or {r["id"] for r in ranking} != set(state["options"]):
+        return
+    ranking.sort(key=lambda r: order_key(r["score"], r["cost"], r["id"]))
+    return dict(result, ranking=ranking)

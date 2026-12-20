@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QComboBox, QLabel
 
 from assistant_ui import Assistant
 from panel_board import Board
@@ -125,6 +125,28 @@ class WindowTests(unittest.TestCase):
     def send(self, *events):
         self.runner.pending.extend(events)
         self.w.poll()
+
+    def test_agent_picker_visible_in_both_views_and_locked_during_run(self):
+        from auction.metadata import AGENTS
+        w = self.open()
+        for tab in (0, 2):
+            w.go(tab)
+            picker = w.page.findChild(QComboBox)
+            self.assertEqual(picker.accessibleName(), "代理人")
+            self.assertEqual(picker.currentData(), "叶瞬光")
+            self.assertEqual({picker.itemData(i) for i in range(picker.count())}, set(AGENTS))
+            self.assertEqual([picker.itemData(i) for i in range(picker.count())
+                              if picker.model().item(i).isEnabled()], ["叶瞬光"])
+            self.assertIn("品类揭示", self.display())
+            QTest.keyClick(picker, Qt.Key_Down)
+            self.assertEqual(picker.currentData(), "叶瞬光")
+        w.page.fields["games"].setText("2")
+        w.start()
+        self.assertEqual(self.runner.starts[0].agent, "叶瞬光")
+        self.assertEqual(json.loads(self.path.read_bytes())["agent"], "叶瞬光")
+        self.assertFalse(w.page.findChild(QComboBox).isEnabled())
+        w.go(2)
+        self.assertFalse(w.page.fields["agent"].isEnabled())
 
     def test_persist_full_form_and_never_start_on_open(self):
         w = self.open()
@@ -459,6 +481,25 @@ class WindowTests(unittest.TestCase):
             self.assertIn(phrase, self.display())
         self.send(("game", "2"), ("row", snap()), ("status", "记录中 · 第 3 轮 · 线索购买"))
         self.assertNotIn("891,000", self.display())
+
+    def test_beta_uses_price_scenario_only_when_forecast_is_missing(self):
+        row = snap()
+        row["state"]["round"] = 5
+        row["stage"] = "最终拍卖"
+        row["result"].update(warnings=[], bid_cap=1750000)
+        row["result"]["beta"] = dict(
+            hidden_count=dict(estimate=12), hidden_value=dict(estimate=710000, math_warning=True),
+            opponent=dict(rival_bid=None, rival_floor=3500000, at_quote=dict(net=168000, high_net=-60000)),
+            confidence=dict(rate=.5, support=23, pool_support=58),
+            terminal=dict(estimate=2500000, last_round=2, consistent=24, support=35, direction="低估"))
+        w = self.open()
+        w.start()
+        self.send(("game", "1"), ("row", row), ("status", "第 5 轮 · 最终拍卖"))
+        for phrase in ("终拍整箱参考 2,500,000", "≥ 3,500,000", "按现价落拍", "+168,000", "-60,000"):
+            self.assertIn(phrase, self.display())
+        w.toggle_compact()
+        self.assertIn("≥ 3,500,000", self.display())
+        self.assertIn("终拍整箱参考 2,500,000", self.display())
 
     def test_rush_full_compact_and_history_do_not_reuse_stale_advice(self):
         hint = dict(decision="consider", fee=100000, cap=2000000, rate=.21, scope="phase",

@@ -142,6 +142,87 @@ class LiveStabilityTests(TestCase):
         self.assertEqual(page.forecast.y(), position)
         self.assertIn("预览价  —", self.text())
 
+    def test_public_cards_change_independently_while_payment_and_rush_stay_paused(self):
+        page = self.w.page
+        first = dict(slot=1, id=8205, gain=13000, score=7800, estimate=True)
+        second = dict(slot=2, id=14001, gain=10000, score=7800, cost=2200)
+        preview = dict(match_id="one", turn=3, cards=[second, first], order=[2, 1], initial=False)
+        card = page.clues
+        rect = card.geometry()
+        self.send(("ready", False), ("public_preview", preview))
+        self.assertEqual(self.w.timer.interval(), 40)
+        self.assertIn("2 号  ›  1 号", page.advice.text())
+        self.assertIn("≈+7,800", self.text())
+        self.assertNotIn("5,200", self.text())
+        self.assertEqual([row[0].property("tone") for row in card.rows], ["good", "blue", "muted"])
+        self.assertNotIn("测试购卡建议", self.text())
+        self.assertNotIn("+56,789", self.text())
+        self.assertIn("上次数学上限", self.text())
+        updated = dict(preview, cards=[first, dict(second, cost=4400, score=5600)], order=[1, 2])
+        self.send(("public_preview", updated))
+        self.assertEqual(card.rows[0][0].text(), "1 号")
+        self.assertEqual(card.rows[1][2].text(), "+5,600")
+        self.assertIn("1 号  ›  2 号", page.advice.text())
+        self.assertIs(self.w.page.clues, card)
+        self.assertEqual(rect, card.geometry())
+        self.w.toggle_compact()
+        self.send()
+        self.assertIn("1 号  ›  2 号", self.text())
+        self.send(("public_preview", None))
+        self.assertNotIn("参考顺序", self.text())
+        leading = dict(slot=2, id=14001, leading=True)
+        self.send(("public_preview", dict(preview, cards=[leading], order=[])))
+        self.assertIn("2 号暂时领先", self.text())
+        self.assertNotIn("参考顺序", self.text())
+        self.send(("public_preview", dict(preview, match_id="previous")))
+        self.assertNotIn("参考顺序", self.text())
+        self.send(("public_preview", dict(preview, turn=2)))
+        self.assertNotIn("参考顺序", self.text())
+        self.send(("public_preview", preview), ("status","出价过低，请核对"))
+        self.assertEqual(self.w.timer.interval(), 100)
+        self.assertNotIn("参考顺序", self.text())
+
+    def test_moving_public_auction_can_open_before_first_stable_quote(self):
+        self.send(("row", dict(market(), stage="公共线索")), ("status","记录中 · 第 3 轮 · 公共线索"))
+        self.assertIsNone(self.w.page.clues)
+        option = dict(slot=1, id=8205, gain=12000, score=6800, estimate=True)
+        preview = dict(match_id="one", turn=3, cards=[option], order=[1], initial=True)
+        self.send(("ready", False), ("status", STATUS), ("public_preview", preview))
+        clues = self.w.page.clues
+        self.assertIn("按上次盘面", self.text())
+        self.assertIn("≈+6,800", self.text())
+        self.assertFalse(self.w.is_current())
+        self.send(("public_preview", None))
+        self.assertIs(self.w.page.clues, clues)
+        self.assertNotIn("≈+6,800", self.text())
+        self.send(("row", market()), ("ready", True))
+        self.assertIs(self.w.page.clues, clues)
+        self.assertNotIn("按上次盘面", self.text())
+
+    def test_opening_order_before_first_snapshot_and_during_skill_reveal(self):
+        for compact in (False, True):
+            if compact:
+                self.w.toggle_compact()
+            status = "第 1 轮 · 线索购买 · 正在核实盘面"
+            self.send(("game", "2"), ("status", status),
+                      ("opening", "开局初排  3 号  ·  未计盘面"))
+            self.assertIn("开局初排  3 号", self.text())
+            self.assertIsNone(self.w.snap)
+            self.assertEqual(self.w.timer.interval(), 40)
+            row = snap()
+            row["state"]["round"] = 1
+            row["result"]["warnings"] = []
+            self.send(("row", row), ("status", "估价中 · 第 1 轮 · 线索购买"),
+                      ("opening", "参考顺序  2 号  ·  盘面复核中"), ("advice", "等待技能揭示"))
+            self.assertIn("参考顺序  2 号", self.text())
+            self.assertIn("等待技能揭示", self.text())
+            self.assertNotIn("开局初排", self.text())
+            self.send(("opening", ""), ("advice", "购买 2 号"))
+            self.assertIn("购买 2 号", self.text())
+            self.assertNotIn("参考顺序", self.text())
+            self.send(("game", "3"))
+            self.assertNotIn("购买 2 号", self.text())
+
     def test_augmented_estimate_does_not_approve_a_quote_before_screen_recheck(self):
         for field, value in (("likely_complete_cats", ["收藏纪念"]),
                              ("item_memory", [dict(x=1, y=1, w=1, h=1, q="S")])):

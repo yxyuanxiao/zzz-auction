@@ -30,8 +30,10 @@ class SkillTests(unittest.TestCase):
         stable(self.m, dict(opening(25), unobscured=False))
         stable(self.m, dict(opening(24), roles=[""]))
         self.assertEqual(self.m.state["complete_cats"], [])
+        self.assertNotIn("skill_categories", self.m.state)
         stable(self.m, opening())
         self.assertEqual(self.m.state["complete_cats"], ["工业物资"])
+        self.assertEqual(self.m.state["skill_categories"], ["工业物资"])
         self.assertEqual(self.events[0][0][1]["complete_cats"], [])
 
     def test_unverified_icons_or_purchases_do_not_lock(self):
@@ -50,6 +52,7 @@ class SkillTests(unittest.TestCase):
         stable(self.m, dict(opening(), turn=2))
         stable(self.m, dict(stage="线索记录", skill_categories=["工业物资"]))
         self.assertFalse(self.m.state["complete_cats"])
+        self.assertEqual(self.m.state["skill_categories"], ["工业物资"])
         count = dict(kind="件数", scope="工业物资", value="2")
         stable(self.m, dict(stage="表格", stats=[dict(count, upper=3)]))
         self.assertFalse(self.m.state["complete_cats"])
@@ -57,6 +60,7 @@ class SkillTests(unittest.TestCase):
         self.assertEqual(self.m.state["complete_cats"], ["工业物资"])
         stable(self.m, dict(stage="表格", stats=[dict(count, value="3")]))
         self.assertFalse(self.m.state["complete_cats"])
+        self.assertNotIn("skill_categories", self.m.state)
         self.assertTrue(self.m.result["warnings"])
 
     def test_conflict_falls_back_without_erasing_observations(self):
@@ -68,6 +72,7 @@ class SkillTests(unittest.TestCase):
         stable(self.m, opening(26, True))
         stable(self.m, opening())
         self.assertEqual(self.m.state["complete_cats"], [])
+        self.assertNotIn("skill_categories", self.m.state)
         self.assertEqual(len(self.m.state["items"]), 2)
         self.assertEqual(self.m.result["bid_cap"], 0)
         self.assertIn("解除", self.events[-1][0][2]["warnings"][0])

@@ -120,3 +120,34 @@ class ConfidenceTests(TestCase):
                 self.assertEqual(out["status"], "unavailable")
                 self.assertIsNone(out["rate"])
                 self.assertIsNone(out["error"])
+
+    def test_pool_weights_matches_equally_and_excludes_the_whole_target(self):
+        from auction.confidence_beta import _by_game
+        for i in range(19):
+            self.game(str(i), actual=1_000_000 if i%2 else 500_000)
+        for i in range(5):
+            self.game("other"+str(i), state=dict(STATE, room=100000))
+        before = load(self.path)
+        self.assertNotIn("pool_support", predict(STATE, RESULT, before))
+        writer = Collector(path=self.path)
+        for turn in range(1, 6):
+            writer("long", dict(STATE, round=turn), RESULT)
+        writer("long", dict(STATE, round=5), RESULT, actual=1_000_000)
+        after = load(self.path)
+        self.assertEqual(predict(STATE, RESULT, after)["pool_support"], 20)
+        self.assertEqual(predict(STATE, RESULT, after, match_id="long"), predict(STATE, RESULT, before))
+        self.assertEqual(_by_game(after, 50000, "叶瞬光")["long"][1], 1)
+        self.assertEqual(after.pools[50000, "叶瞬光"][2], .5)
+
+    def test_forward_pool_excludes_unsettled_first_matches_and_future_games(self):
+        point = (1., 3., 0., .1)
+        rows = {i: (point, .1) for i in range(21)}
+        history = {(50000, "叶瞬光", 1):rows, (50000, "叶瞬光", 5):dict(rows)}
+        times = {i:(i, i+.5) for i in rows}
+        times[0] = (0,23)
+        with patch("builtins.print"):
+            a,b = check(history, 50000, "叶瞬光", timeline=times, last=1)
+            self.assertEqual(a,b)
+            times[0] = (0,.5)
+            a,b = check(history, 50000, "叶瞬光", timeline=times, last=1)
+            self.assertNotEqual(a,b)

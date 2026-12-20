@@ -8,7 +8,7 @@ from typing import Optional
 from uuid import uuid4
 
 from auction.boards import CATALOG, consensus
-from auction.card_order import order_key
+from auction.card_order import order_key, reprice
 from auction.bidding import (DEFAULT_LOW_SAMPLE_BID, DEFAULT_FINAL_BID_MODE, DEFAULT_MINIMUM_BID_SECONDS,
                              DEFAULT_FINAL_STOP_SECONDS, DEFAULT_PUBLIC_STOP_SECONDS,
                              DEFAULT_NORMAL_BID, check_normal_bid, normal_policy,
@@ -17,6 +17,7 @@ from auction.bidding import (DEFAULT_LOW_SAMPLE_BID, DEFAULT_FINAL_BID_MODE, DEF
 from auction.receipts import receipt_issue, verified_bid
 from auction.rush import advice as rush_advice
 from auction.item_memory import ItemMemory, screen_state
+from auction.metadata import LIVE_AGENTS, check_live_agent
 from .bid_rejection import ACK_POINT
 from .clue_costs import ClueCosts
 from .extremes import ExtremeEvidence
@@ -24,7 +25,7 @@ from .large_raise import LARGE_RAISE_POINT
 from .skill import CATEGORIES, SkillEvidence, partial_cells
 from .z_preview import z_preview
 
-AGENT = "叶瞬光"
+AGENT = LIVE_AGENTS[0]
 ROOMS = {"新贵场": (50000, 3000, 250000), "富豪场": (100000, 6000, 500000)}
 ROUND_STAGES = {"线索购买", "公共线索", "线索拍卖"}
 REJECTION_STAGES = {"终拍出价过低", "线索出价过低"}
@@ -221,12 +222,14 @@ class Match:
     """Accept only repeated observations. The caller explicitly acknowledges clicks."""
 
     def __init__(self, predict, record, room="新贵场", max_bid=0, clue_budget=12000,
-                 *, auto_match=False, public_bid_cap=0, low_sample_bid=DEFAULT_LOW_SAMPLE_BID,
+                 *, agent=AGENT, auto_match=False, public_bid_cap=0, low_sample_bid=DEFAULT_LOW_SAMPLE_BID,
                  normal_bid=DEFAULT_NORMAL_BID,
                  play=False, final_bid_mode=DEFAULT_FINAL_BID_MODE,
                  minimum_bid_seconds=DEFAULT_MINIMUM_BID_SECONDS,
                  final_stop_seconds=DEFAULT_FINAL_STOP_SECONDS,
                  public_stop_seconds=DEFAULT_PUBLIC_STOP_SECONDS, beta=None, refresh_snapshot=None):
+        check_live_agent(agent)
+        self.agent = agent
         check_final_options(final_bid_mode, minimum_bid_seconds, final_stop_seconds)
         check_normal_bid(normal_bid)
         self.normal_bid = normal_bid
@@ -402,7 +405,7 @@ class Match:
         same_phase = (previous.get("stage")==key["stage"] and previous.get("turn")==key.get("turn"))
         if same_phase:
             if role and role==(previous.get("roles") or [""])[0]:
-                if role!=AGENT:
+                if role!=self.agent:
                     self.stop(f"1P 为{role}，与指定角色不符")
                     return
                 self.role_ok = True
@@ -414,7 +417,7 @@ class Match:
                 self.room_ok = True
         if self.started:
             return
-        person = "1P 叶瞬光已确认" if self.role_ok else ("1P 角色复核中" if role else "未读到 1P 头像")
+        person = f"1P {self.agent}已确认" if self.role_ok else ("1P 角色复核中" if role else "未读到 1P 头像")
         venue = self.room_name+"已确认" if self.room_ok else ("场次复核中" if signal else "未读到场次依据")
         waits = []
         if not self.room_ok and not signal:
@@ -436,13 +439,13 @@ class Match:
             if point and (0,name) not in self.actions:
                 return Action(name, *point, cost=cost)
         if stage=="角色选择":
-            if frame.get("selected")==AGENT:
-                self.status = "已选叶瞬光，等待确认按钮"
+            if frame.get("selected")==self.agent:
+                self.status = f"已选{self.agent}，等待确认按钮"
                 if frame.get("confirm"):
                     return button("确定角色",(876,586))
             else:
-                self.status = "等待叶瞬光头像，请将角色滚动到可见位置"
-                return button("选择角色",frame.get("available",{}).get(AGENT))
+                self.status = f"等待{self.agent}头像，请将角色滚动到可见位置"
+                return button("选择角色",frame.get("available",{}).get(self.agent))
             return
         if not self.auto_match:
             self.status = "请手动匹配、准备，入局后自动核验"
@@ -456,14 +459,14 @@ class Match:
             self.status = "等待匹配结果" if self.queue_phase != "prepared" else "已尝试准备，等待进入对局"
             return
         if stage=="匹配成功":
-            if (venue and venue!=self.room_name) or (selected and selected!=AGENT):
+            if (venue and venue!=self.room_name) or (selected and selected!=self.agent):
                 self.stop("准备界面的场次或角色不符，已停止")
                 return
             if self.queue_phase == "prepared":
                 self.status = "已尝试准备，等待进入对局或返回选场"
                 return
             self.queue_phase = "invited"
-            if venue==self.room_name and selected==AGENT:
+            if venue==self.room_name and selected==self.agent:
                 self.status = "匹配成功，等待核验准备按钮"
                 if frame.get("ready_button"):
                     return Action("准备", *frame["ready_button"])
@@ -477,10 +480,10 @@ class Match:
         if self.queue_phase != "idle":
             # A refusal can return us to the venue picker before anyone
             # enters the auction. Keep the original target and the same game.
-            if (stage != "选场" or venue != self.room_name or selected != AGENT
+            if (stage != "选场" or venue != self.room_name or selected != self.agent
                     or not frame.get("room_buttons", {}).get(self.room_name)
                     or not frame.get("match_button")):
-                self.status = "等待重新核实选场、叶瞬光、入场费和匹配按钮"
+                self.status = f"等待重新核实选场、{self.agent}、入场费和匹配按钮"
                 return
             self.status = f"匹配未开局，已返回{venue}，重新匹配"
             # Do not rearm the ready button on a preview: the pre-click
@@ -489,10 +492,10 @@ class Match:
         if venue!=self.room_name or self.room_name not in frame.get("room_buttons",{}):
             self.status = f"等待核实{self.room_name}已解锁及入场费"
             return button("选择场次",frame.get("room_buttons",{}).get(self.room_name))
-        if selected!=AGENT:
-            self.status = f"{venue}已确认，等待核实大厅角色叶瞬光"
+        if selected!=self.agent:
+            self.status = f"{venue}已确认，等待核实大厅角色{self.agent}"
             return button("打开角色选择",frame.get("role_button"))
-        self.status = f"叶瞬光 · {venue} · 等待可用的匹配按钮"
+        self.status = f"{self.agent} · {venue} · 等待可用的匹配按钮"
         return button("开始匹配",frame.get("match_button"),self.room)
 
     def _read_bid(self, key):
@@ -533,6 +536,9 @@ class Match:
         self.decision_note = ""
         self.rush = None
         if self.done:
+            return
+        if frame.get("opening_only"):
+            self.last_key = None
             return
         stage = frame.get("stage")
         if stage == "抢拍公示":
@@ -587,7 +593,7 @@ class Match:
         if not (self.role_ok and self.room_ok):
             return
         if stage in ROUND_STAGES and frame.get("turn") not in (1,2,3,4):
-            self.status = "1P 叶瞬光和场次已确认 · 等待回合数"
+            self.status = f"1P {self.agent}和场次已确认 · 等待回合数"
             return
         if not self.turn and stage in ("线索记录","表格"):
             self.status = "请收起记录或表格，等待读取回合数"
@@ -777,7 +783,7 @@ class Match:
         complete = self.skill.observe(frame, self.items, self.partial)
         likely = self.skill.soft_categories(frame, self.turn, self.items, self.partial, fresh, complete)
         offers = _available_offers(frame)
-        state = {"room": self.room, "agent": AGENT, "round": self.turn,
+        state = {"room": self.room, "agent": self.agent, "round": self.turn,
                  "items": self.items, "known": self.known.copy(), "spent": self.spent,
                  "complete_cats": complete, "partial": self.partial,
                  "costs": {str(o["id"]): o["cost"] for o in offers},
@@ -794,6 +800,9 @@ class Match:
             state["revealed_ids"] = sorted(self.revealed_ids)
         if self.category_reveals:
             state["category_reveals"] = {k:sorted(v) for k,v in self.category_reveals.items()}
+        drawn = self.skill.confirmed_draws(self.turn)
+        if drawn:
+            state["skill_categories"] = drawn
         counts = {k:n for k,n in self.skill.counts.items() if k not in self.skill.rejected}
         if counts:
             state["category_counts"] = counts
@@ -811,6 +820,13 @@ class Match:
                 state["likely_complete_cats"] = likely
         if state == self._failed_context:
             state = screen_state(state)
+        if (stage == self.stage == "线索拍卖" and state != self.state
+                and self.rejected_cats == self.skill.rejected and not self.extremes.rejected):
+            # This branch is reached only after the normal whole-frame check.
+            # Price-only changes do not affect the posterior or information gain.
+            updated = reprice(self.state, self.result, state)
+            if updated is not None:
+                self.state, self.result = state, updated
         if (state != self.state or self.result is None
                 or self.rejected_cats != self.skill.rejected):
             try:
@@ -822,6 +838,7 @@ class Match:
                 # price or count. Re-try without the lock, never drop a clue.
                 for cat in complete:
                     self.skill.reject(cat)
+                state.pop("skill_categories", None)
                 state["complete_cats"] = []
                 state.pop("complete_grades",None)
                 result = self._estimate(state)
@@ -895,9 +912,9 @@ class Match:
         personal = stage == "线索购买"
         if personal and (type(frame.get("shop_seconds")) is not int or frame["shop_seconds"] < 3):
             return self._note("倒计时未核实或不足 3 秒")
-        if personal and self.turn == 1 and (frame.get("own_category_banner")
-                                            or frame["shop_seconds"] > 24):
-            return  # Allow skill animation and the covered upper-left cell to settle.
+        if (personal and self.agent == "叶瞬光" and self.turn in (1, 2, 3)
+                and (frame.get("own_category_banner") or frame["shop_seconds"] > 24)):
+            return self._note("等待品类揭示结束，倒计时到 24 秒后复核选卡")
         # A confirmed purchase leaves only a free navigation button. A model
         # warning never authorizes skipping an available purchase or paying.
         if personal:

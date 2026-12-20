@@ -26,6 +26,7 @@ class Beta:
         self.hidden = hidden or {}
         self.history = history
         self._pending = None
+        self.history_future = None
 
     @classmethod
     def live(cls, room, agent, archive=None):
@@ -46,7 +47,17 @@ class Beta:
                 if (data["version"] == VERSION and data["catalog"] == DATA["version"]
                         and (data["room"], data["agent"]) == (room, agent)):
                     hidden = data["hidden"]
-                    history = {}
+                    from .confidence_beta import History
+                    history = History()
+                    history.anonymous = True
+                    history.add_pool(room, agent, data.get("confidence_pool"))
+                    from . import terminal_beta
+                    terminal = data.get("terminal")
+                    if isinstance(terminal, dict):
+                        for turn in (2, 3, 4):
+                            params = terminal.get(str(turn))
+                            if terminal_beta.valid(params):
+                                history.terminal[room, agent, turn] = tuple(params)
                     for turn, points in data["confidence"].items():
                         # Serialized RBF centres carry no match IDs or boards.
                         for x, error in points:
@@ -80,6 +91,16 @@ class Beta:
 
     def refresh(self, state, result, previous, extra=None):
         """Keep pre-auction forecasts, update live rivals and the final policy cap."""
+        # An opening estimate never waits for full-archive calibration. Until
+        # it arrives, keep the same small frozen model used in read-only mode.
+        if self.history_future is not None and self.history_future.done():
+            future, self.history_future = self.history_future, None
+            try:
+                loaded = future.result()
+                if loaded is not None:
+                    self.history = loaded
+            except ERRORS:
+                pass
         extra = extra or {}
         try:
             from .opponent_beta import predict
@@ -93,7 +114,17 @@ class Beta:
             confidence = predict(state, result, self.history)
         except ERRORS:
             confidence = unavailable("可信度模型暂不可用")
-        return dict(previous, version=VERSION, opponent=opponent, confidence=confidence)
+        data = dict(previous, version=VERSION, opponent=opponent, confidence=confidence)
+        # A cached board can be reused after leaving the bidding screen.
+        data.pop("terminal", None)
+        try:
+            from . import terminal_beta
+            ref = terminal_beta.predict(state, result, extra, self.history)
+            if ref:
+                data["terminal"] = ref
+        except ERRORS:
+            pass
+        return data
 
 
 def summary(data):
@@ -101,7 +132,15 @@ def summary(data):
         return f"{v:,}{unit}" if type(v) is int else "—"
     pct = data["confidence"].get("rate")
     confidence = f"{pct:.0%}" if pct is not None else "—"
+    rival = data["opponent"]
+    quote = "对手最高价预估 " + number(rival.get("rival_bid"))
+    if rival.get("rival_bid") is None and rival.get("rival_floor"):
+        quote = "对手已报 " + number(rival["rival_floor"])
+        if rival.get("at_quote"):
+            quote += " · 按现价落拍净收益试算 P50 " + number(rival["at_quote"].get("net"))
+    ref = data.get("terminal")
     return ("AI 预测 Beta · 隐藏 " + number(data["hidden_count"].get("estimate"), " 件")
             + " · 隐藏价值 " + number(data["hidden_value"].get("estimate"))
-            + " · 对手最高价预估 " + number(data["opponent"].get("rival_bid"))
-            + " · P50 误差不超 20% 的概率 " + confidence)
+            + " · " + quote
+            + " · P50 误差不超 20% 的概率 " + confidence
+            + (" · 终拍整箱参考 " + number(ref.get("estimate")) if ref else ""))

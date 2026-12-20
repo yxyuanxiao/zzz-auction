@@ -7,7 +7,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from .catalog import SHAPE
+from .catalog import GRADES, SHAPE
 
 
 # Largest first resolves ties. Only the final 1×1 shape is implicit in DFS.
@@ -43,6 +43,73 @@ def origins(free):
     nine = wide & (wide >> 12)
     return (nine & (nine >> 1), nine & (nine >> 12), nine,
             wide, tall, square, vertical, horizontal, free)
+
+
+@lru_cache(256)
+def prefix_minimum(used, low, high, budget=2500):
+    """Lower bound on non-fixed pieces needed to cover the occupied prefix.
+
+    Use every catalogue shape, ignoring identity, grade and unlocated items.
+    A solution may extend past low, or leave holes after low. This relaxation
+    can only *reduce* the minimum. A budget stop is never a proof.
+    """
+    required = (1 << low) - 1
+    memo = {}
+
+    def visit(free):
+        nonlocal budget
+        if not free & required:
+            return 0
+        if free in memo:
+            return memo[free]
+        if budget <= 0:
+            return None
+        budget -= 1
+        # The first uncovered cell must start a new rectangle. Any earlier
+        # origin is already occupied. A 1x1 always fits in this relaxation.
+        first = free & -free
+        pos = first.bit_length() - 1
+        best = pop(free & required)
+        for starts, shape in zip(origins(free), FOOTPRINT):
+            if starts & first:
+                rest = visit(free ^ (shape << pos))
+                if rest is None:
+                    return None
+                best = min(best, 1 + rest)
+                if best == 1:
+                    break
+        memo[free] = best
+        return best
+
+    return visit(((1 << high) - 1) & ~used)
+
+
+def describe_minimum(e):
+    """Show a conditional count bound without changing sampling or payments."""
+    if not e.grid.placed or 8201 in e.known:
+        return
+    known = {q: e.counts[q][0] for q in GRADES
+             if q in e.counts and len(e.counts[q]) == 1}
+    if len(known) < 2:
+        return
+    extra = prefix_minimum(e.grid.used, e.lo, e.hi)
+    if extra is None:
+        return
+    minimum = len(e.grid.placed) + extra
+    remaining = [q for q in GRADES if q not in known]
+    need = minimum - sum(known.values())
+    if minimum <= len(e.pools) or need <= 0:
+        return
+    note = (f'若前 {e.lo} 格连续铺放，已定位 {len(e.grid.placed)} 件，'
+            f'至少还要 {extra} 件，全箱至少 {minimum} 件')
+    if remaining:
+        unit = '合计' if len(remaining) > 1 else ''
+        note += (f'。{"、".join(known)} 共 {sum(known.values())} 件，'
+                 f'{"、".join(remaining)} {unit}至少 {need} 件')
+    else:
+        note += '。各品质件数之和不足，请核对读数'
+    if note not in e.deductions:
+        e.deductions.append(note)
 
 
 def solve(free, counts, budget=600):
@@ -215,6 +282,7 @@ def prepare(e):
     """Check prefix lengths independently of the finite catalogue draws."""
     e.layout = e.packing = None
     e.prefixes = None
+    describe_minimum(e)
     extra = e.known.get(8201)
     if extra is not None:
         extra -= len(e.pools)

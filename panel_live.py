@@ -6,10 +6,10 @@ from auction.bidding import selected_quantile
 from auction.receipts import verified_bid
 from auction.rush import PHASES
 from panel_history import calibrated_interval
-from panel_live_clues import LiveClues
+from panel_live_clues import LiveClues, public_hint
 from panel_live_rush import LiveRush
 from panel_views import (bid_cap_label, bid_mode_summary, estimate_band, final_hint, money,
-                         percent, public_bid_summary, warning_lines)
+                         percent, public_bid_summary, rival_figure, terminal_note, warning_lines)
 from panel_widgets import CardGroup, LiveLabel, Page, box, line, row
 
 
@@ -66,6 +66,7 @@ class Forecast(CardGroup):
             value = LiveLabel(ui, size=15, bold=True, align=Qt.AlignRight)
             stack.addLayout(row(name, (note, 3), (value, 2)))
             self.fields.append((name, note, value))
+        self.terminal = _field(ui, stack, size=12, color="blue", bold=True)
         self.notes = _field(ui, stack, lines=2, size=12, color="muted")
 
     def refresh(self, ui, beta):
@@ -75,6 +76,9 @@ class Forecast(CardGroup):
             name.setToolTip(tooltip)
             note.set_value(text, tooltip=tooltip)
             amount.set_value(figure, "muted" if figure == "—" else "blue", tooltip)
+        ref = terminal_note(beta.get("terminal"))
+        self.terminal.setVisible(bool(ref))
+        self.terminal.set_value(ref)
         self.notes.set_value(" ".join(text for text, _ in notes) or "仅供参考，不参与出价。")
 
 
@@ -85,7 +89,7 @@ class LivePage(Page):
         self.small = ui.small
         self.match_id = ui.snap.get("match_id")
         self._estimate_key = self._board_key = self._forecast_key = None
-        self._last_snap = self._current = self._hint = None
+        self._last_snap = self._current = self._hint = self._preview = None
         self._phase = None
         self.rush = self.clues = self.final = None
         stage = f"第 {ui.game} 局" if ui.game else "对局中"
@@ -98,7 +102,7 @@ class LivePage(Page):
             self.status = LiveLabel(ui, size=13, bold=True)
             head.addLayout(row(badge, (self.status, 1)))
         else:
-            head = self.card(badge, ui.tip(f"叶瞬光   /   {ui.settings.room}"))
+            head = self.card(badge, ui.tip(f"{ui.settings.agent}   /   {ui.settings.room}"))
             head.setSpacing(6)
             self.status = _field(ui, head, size=15, bold=True)
         self.advice = _field(ui, head, size=13, bold=True, lines=2, elide=Qt.ElideMiddle)
@@ -115,6 +119,7 @@ class LivePage(Page):
             self.band = _field(ui, head, size=12, color="muted")
             self.hidden = _field(ui, head, size=12, color="blue", bold=True)
             self.rival = _field(ui, head, size=12, color="muted")
+            self.terminal = _field(ui, head, size=12, color="blue")
         else:
             tiles = row(gap=9)
             for name in ("estimate", "cap"):
@@ -164,23 +169,32 @@ class LivePage(Page):
     def refresh(self, ui):
         snap = ui.snap
         phase = snap.get("stage"), snap["state"].get("round")
-        self._set_phase(ui, phase)
         current = ui.is_current()
+        ready = current and ui.reading_ready
+        preview = ui.public_preview
+        if (preview and (preview["match_id"] != self.match_id or preview["turn"] != phase[1]
+                         or "线索拍卖" not in ui.status or f"第 {phase[1]} 轮" not in ui.status)):
+            preview = None
+        # Stable card identities can arrive before the first stable prices.
+        # Leave their space in place through brief interruptions.
+        if preview or (not ready and self._phase == ("线索拍卖", phase[1]) and self._last_snap is snap):
+            phase = "线索拍卖", phase[1]
+        self._set_phase(ui, phase)
         result = snap["result"]
         quantile = selected_quantile(result)
         paused = bool(result.get("warnings") and not quantile)
-        self._read_status(ui, current, paused)
-        ready = current and ui.reading_ready
+        self._read_status(ui, current, paused, preview)
         changed = self._last_snap is not snap or (current, ready) != self._current
         hint = ui.live_rush if ready else None
         if self.rush and (changed or hint != self._hint):
             self.rush.refresh(hint)
         self._hint = hint
+        if self.clues and (changed or self._preview != preview):
+            self.clues.refresh(snap, ready, preview)
+        self._preview = preview
         if not changed:
             return
         self._last_snap, self._current = snap, (current, ready)
-        if self.clues:
-            self.clues.refresh(snap, ready)
         if self.final:
             self.final.refresh(ui, current)
         estimate = "箱值 P50" if self.small else "整箱估价  ·  P50"
@@ -205,28 +219,42 @@ class LivePage(Page):
             self._forecast_key = beta
         self._details(ui, snap)
 
-    def _read_status(self, ui, current, paused):
+    def _read_status(self, ui, current, paused, preview):
         result, settings = ui.snap["result"], ui.settings
         self.status.set_value(ui.status or "正在核实拍卖画面", "bad" if ui.failure else "ink")
         warnings = " / ".join(warning_lines(result))
-        if not current:
+        if not current and not preview:
             self.advice.set_value("上次拍前快照  ·  非实时建议", "muted")
             self.info.set_value("等待核实当前回合与拍卖界面", "muted")
             return
+        order = public_hint(preview)
+        if current and ui.snap.get("stage") == "线索购买" and ui.snap["state"].get("round") == 1:
+            order = ui.opening
         if warnings:
             self.advice.set_value(warnings, "bad" if paused else "accent")
-        elif ui.reading_ready and ui.advice:
+        elif order and ui.opening:
+            self.advice.set_value(order, "blue")
+            order = ""
+            if ui.reading_ready and ui.advice:
+                self.info.set_value(ui.advice, "muted")
+                return
+        elif current and ui.reading_ready and ui.advice:
             self.advice.set_value(("核验  " if settings.play else "建议  ") + ui.advice, "accent")
+        elif order:
+            self.advice.set_value(order, "blue")
+            order = ""
         else:
             self.advice.set_value("正在核实最新拍卖信息", "muted")
         info = ""
-        stage = ui.snap.get("stage")
+        stage = "线索拍卖" if preview else ui.snap.get("stage")
         if self.small and settings.play:
             if stage == "最终拍卖" and settings.max_bid:
                 info = bid_mode_summary(settings)
             elif stage == "线索拍卖":
                 info = "公共线索竞价  " + public_bid_summary(settings)
-        if info:
+        if order and (self.small or not ui.reading_ready):
+            self.info.set_value(order, "blue")
+        elif info:
             self.info.set_value(info, "blue")
         elif warnings and ui.reading_ready and ui.advice:
             self.info.set_value(ui.advice, "muted")
@@ -250,10 +278,14 @@ class LivePage(Page):
             self.band.set_value(f"模拟 P10 – P90     {money(r.get('low'))}  –  {money(r.get('high'))}")
         count = money(beta.get("hidden_count", {}).get("estimate"))
         value = money(beta.get("hidden_value", {}).get("estimate"))
-        rival = money(beta.get("opponent", {}).get("rival_bid"))
+        rival = rival_figure(beta.get("opponent", {}))
         rate = percent(beta.get("confidence", {}).get("rate"))
         self.hidden.set_value(f"AI Beta   隐藏 {count} 件  ·  {value}")
         self.rival.set_value(f"对手最高价 {rival}   ·   误差 ≤ 20% 的概率 {rate}")
+        ref = terminal_note(beta.get("terminal"))
+        self.terminal.setVisible(bool(ref))
+        self.terminal.set_value("终拍整箱参考 " + money((beta.get("terminal") or {}).get("estimate"))
+                                + "  ·  不参与出价" if ref else "", tooltip=ref)
 
     def _details(self, ui, snap):
         # These sections can contain a large board and a user-expanded example.

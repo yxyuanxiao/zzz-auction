@@ -20,6 +20,20 @@ def money(n, signed=False):
     return f"{n:+,.0f}" if signed else f"{n:,.0f}"
 
 
+def rival_figure(rival):
+    if rival.get("rival_bid") is None and rival.get("rival_floor"):
+        return "≥ " + money(rival["rival_floor"])
+    return money(rival.get("rival_bid"))
+
+
+def terminal_note(ref):
+    if not isinstance(ref, dict) or type(ref.get("estimate")) is not int:
+        return ""
+    return (f"终拍整箱参考 {money(ref['estimate'])}  ·  "
+            f"第 {ref.get('last_round')} 轮后，{ref.get('consistent')}/{ref.get('support')} 局"
+            f"{ref.get('direction', '')}  ·  不参与出价")
+
+
 def percent(n):
     return f"{n:.0%}" if type(n) in (int, float) and 0 <= n <= 1 else "—"
 
@@ -301,6 +315,8 @@ class Views:
             for widget in (title, note, num):
                 widget.setToolTip(tooltip)
             stack.addLayout(row(title, (note, 1), num))
+        if ref := terminal_note(data.get("terminal")):
+            stack.addWidget(self.text(ref, "blue", 12, True))
         for text, tone in notes:
             stack.addWidget(self.tip(text, tone))
 
@@ -318,15 +334,15 @@ class Views:
             elif n is not None:
                 note = ("数学 " + money(head.get("base")) + unit if head.get("support")
                         else "仅数学，暂无模型")
+                if head.get("math_warning"):
+                    note = "估价有警告，仅数学"
                 tip += f"。模拟 P10 – P90  {money(head.get('low'))} – {money(head.get('high'))}{unit}"
             entries.append((name, note, money(n) + unit if n is not None else "—", tip))
         pressure = rival.get("pressure")
         rival_bid = rival.get("rival_bid")
         opponent_note = (f"触及上限概率 {percent(pressure)}" if pressure is not None
                          else "预估最高价" if rival_bid is not None else rival.get("reason", "数据不足"))
-        figure = money(rival_bid)
-        if rival_bid is None and rival.get("rival_floor"):
-            figure = "≥ " + money(rival["rival_floor"])
+        figure = rival_figure(rival)
         tip = ("对手最终最高报价均值及达到数学上限的概率。"
                + str(rival.get("reason", "")) + f"。相似局有效样本约 {rival.get('support', 0)} 局。")
         if rival.get("rate") is not None:
@@ -334,14 +350,24 @@ class Views:
         if rival.get("pass_dividend") is not None:
             tip += (f"。若让对手拍走，按 P50 估算分红 {money(rival['pass_dividend'])}，"
                     f"覆盖当前花费的概率 {percent(rival.get('pass_recovery'))}。")
+        elif rival.get("at_quote"):
+            scenario = rival["at_quote"]
+            text = "若按现价落拍，净收益试算  P50 " + money(scenario.get("net"), True)
+            if "high_net" in scenario:
+                text += "  ·  P90 " + money(scenario["high_net"], True)
+            notes.append((text, "muted"))
+            tip += ("仅按当前对手报价和入场费试算，已扣我方全部已知成本。"
+                    f"按 P50 箱值，对手报到 {money(scenario.get('break_even_bid'))} 可回本。")
         entries.append(("对手最高价预测", opponent_note, figure, tip))
         if rival.get("last_round") and rival.get("pass_dividend") is not None:
             notes.append((f"若放弃跟价，预计分红 {money(rival['pass_dividend'])}  ·  "
                           f"回本概率 {percent(rival.get('pass_recovery'))}", "muted"))
         rate = confidence.get("rate")
         note = "P50 误差 ≤ 20%" if rate is not None else confidence.get("reason", "数据不足")
-        entries.append(("估价可信度", note, percent(rate),
-                        "按同场次、角色和轮次估计，比较数学 P50 与实际箱值。"+str(confidence.get("reason", ""))))
+        explanation = "按同场次、角色和轮次估计，比较数学 P50 与实际箱值。"
+        if confidence.get("pool_support"):
+            explanation += f"另用 {confidence['pool_support']} 局跨轮校准，每局权重相同。"
+        entries.append(("估价可信度", note, percent(rate), explanation + str(confidence.get("reason", ""))))
         details = []
         if count.get("support") or value.get("support"):
             details.append(f"棋盘 {max(count.get('support', 0), value.get('support', 0))} 局")
@@ -360,9 +386,11 @@ class Views:
             return
         count = money(data.get("hidden_count", {}).get("estimate"))
         value = money(data.get("hidden_value", {}).get("estimate"))
-        rival = money(data.get("opponent", {}).get("rival_bid"))
+        rival = rival_figure(data.get("opponent", {}))
         rate = percent(data.get("confidence", {}).get("rate"))
         stack.addWidget(self.text(f"AI Beta   隐藏 {count} 件  ·  {value}", "blue", 12, True))
+        if ref := terminal_note(data.get("terminal")):
+            stack.addWidget(self.tip(ref, "blue"))
         stack.addWidget(self.tip(f"对手最高价 {rival}   ·   误差 ≤ 20% 的概率 {rate}"))
 
     def rush_card(self, page, hint, historic):

@@ -46,8 +46,23 @@ class HiddenUpgradeTests(TestCase):
         games.append(Game(9., 10., [sample()]*4))
         games.append(Game(10., 12., [sample(label=700_000)]))
         errors = validation_errors(games)["hidden_value"]
-        self.assertEqual(errors, [(200_000., 225_000., 250_000.),
-                                  (100_000., 75_000., 50_000.),
-                                  (200_000., 225_000., 250_000.)])
+        # Both variants now use the compact kernel on clean observations.
+        self.assertEqual(errors, [(200_000., 250_000., 250_000.),
+                                  (100_000., 50_000., 50_000.),
+                                  (200_000., 250_000., 250_000.)])
         self.assertFalse(validation_errors(games[:8]))
         self.assertEqual(len(validation_errors(games, forward=False)["hidden_value"]), 11)
+
+    def test_warning_filters_only_the_price_target_and_keeps_validation_row(self):
+        games = [Game(i, i+.5, [sample()]) for i in range(8)]
+        warned = sample(label=700_000)
+        warned[1]["hidden_value"]["math_warning"] = True
+        games.append(Game(9, 10, [warned], "late"))
+        errors = validation_errors(games, recent={"late"})["hidden_value"]
+        self.assertEqual(errors, [(200_000., 250_000., 200_000.)])
+        self.assertEqual(train(games)["hidden_value"]["support"], 8)
+        self.assertEqual(train(games, keep_warned=True)["hidden_value"]["support"], 9)
+        for game in games:
+            game.rows[0][0][2]["hidden_count"] = 10
+        self.assertEqual(train(games)["hidden_count"]["support"], 9)
+        self.assertEqual(warned[0][2]["hidden_value"], 700_000)

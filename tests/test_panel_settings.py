@@ -27,6 +27,19 @@ class PanelSettingsTests(unittest.TestCase):
             with self.assertRaises(FrozenInstanceError):
                 settings.play = True
 
+    def test_legacy_agent_and_invalid_agent(self):
+        original = Settings(room="富豪场", games=0, flow=3, max_bid=1500000, record=False)
+        data = asdict(original)
+        self.assertEqual(data.pop("agent"), "叶瞬光")
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.json"
+            path.write_text(json.dumps(data), encoding="utf8")
+            self.assertEqual(load_settings(path), original)
+            self.assertEqual(json.loads(path.read_bytes()), data)
+            path.write_text(json.dumps(dict(data, agent="卡芙卡")), encoding="utf8")
+            with self.assertRaises(ValueError):
+                load_settings(path)
+
     def test_form_parse_limits(self):
         form = dict(asdict(Settings()), games="999", flow="3", clue_budget="100,000",
                     max_bid=" 20，000，000 ", public_bid_cap="20000000", opacity="65")
@@ -37,6 +50,7 @@ class PanelSettingsTests(unittest.TestCase):
 
     def test_invalid_form(self):
         invalid = {
+            "agent": ["卡芙卡", "雅", "", None, 5, ["叶瞬光"]],
             "room": ["", "其他场"], "play": [1, "0"], "record": ["true"], "topmost": [0], "dark": [1],
             "games": [True, "1.0", -1, "1000", ""], "opacity": [64, "101"], "flow": [0, 4],
             "clue_budget": [-1, "100,001", "12,00", "1e3", "9" * 5000],
@@ -64,7 +78,7 @@ class PanelSettingsTests(unittest.TestCase):
                 settings = Settings(play=play, record=record, room="富豪场", games=0,
                                     max_bid=4_000_000, public_bid_cap=5_000, flow=flow, clue_budget=15_000)
                 self.assertEqual(vars(settings.to_args()), dict(
-                    play=play, record=record, room="富豪场", games=0,
+                    play=play, record=record, room="富豪场", games=0, agent="叶瞬光",
                     clue_budget=15_000, max_bid=4_000_000 if play else 0,
                     public_bid_cap=5_000 if play else 0, public_stop_seconds=3, normal_bid="p25", low_sample_bid="p50",
                     final_bid_mode="step", minimum_bid_seconds=8, final_stop_seconds=3,

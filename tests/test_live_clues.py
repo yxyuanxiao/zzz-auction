@@ -20,8 +20,9 @@ class LiveClueTests(TestCase):
     def test_prices_and_scores_clear_without_replacing_or_moving_rows(self):
         ui = Views()
         ui.settings = Settings(play=True, public_bid_cap=8000)
-        offer = dict(id=8205, slot=2, cost=2600, quote_verified=True)
-        ranking = [dict(id=8205, cost=2600, gain=4400, score=1800),
+        offer = dict(id=7002, slot=2, cost=2600, quote_verified=True)
+        ranking = [dict(id=7002, cost=2600, gain=4400, score=1800,
+                        skill="后续可能免费", basis="叶瞬光后续技能有 40% 机会揭示"),
                    dict(id=8301, redundant=True, reason="已知总价")]
         frame = dict(stage="线索拍卖", result=dict(ranking=ranking), offers=[offer])
         for width, ui.c in ((414, LIGHT), (620, DARK)):
@@ -39,8 +40,9 @@ class LiveClueTests(TestCase):
                 return " ".join(w.text() for w in card.findChildren(QLabel))
 
             text = refresh(frame)
-            for value in ("线索优先级", "2 号", "+1,800", "2,600", "已知总价", "8,000"):
+            for value in ("线索优先级", "2 号", "+1,800", "2,600", "已知总价", "8,000", "后续可能免费"):
                 self.assertIn(value, text)
+            self.assertIn("40%", card.rows[0][-1].toolTip())
             labels = card.findChildren(QLabel)
             positions = [w.y() for w in labels]
             height = card.height()
@@ -50,6 +52,8 @@ class LiveClueTests(TestCase):
                                current=bool(changed))
                 self.assertNotIn("+1,800", text)
                 self.assertNotIn("2,600", text)
+                self.assertNotIn("后续可能免费", text)
+                self.assertNotIn("40%", card.rows[0][-1].toolTip())
                 if not changed:
                     self.assertNotIn("线索优先级", text)
                     self.assertNotIn("已知总价", text)

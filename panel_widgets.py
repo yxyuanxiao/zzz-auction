@@ -25,6 +25,7 @@ ICONS = {
     "min": '<path d="M5 12h14"/>',
     "close": '<path d="M6 6l12 12M18 6 6 18"/>',
     "right": '<path d="M9 6l6 6-6 6"/>',
+    "down": '<path d="M6 9l6 6 6-6"/>',
     "back": '<path d="M19 12H4m7-7-7 7 7 7"/>',
     "play": '<path d="M7 4l13 8-13 8Z" fill="currentColor"/>',
     "stop": '<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor"/>',
@@ -66,7 +67,7 @@ def style(c):
     QPushButton {{border:0;border-radius:7px;padding:6px 9px;background:{field};color:{muted};font-weight:600;}}
     QPushButton:hover {{background:{hover};color:{ink};}}
     QPushButton:checked {{background:{tint};color:{accent};}}
-    QPushButton:disabled, QLineEdit:disabled {{color:{muted};background:{bg};}}
+    QPushButton:disabled, QLineEdit:disabled, QComboBox:disabled {{color:{muted};background:{bg};}}
     QPushButton#tool {{background:transparent;padding:0;}}
     QPushButton#tool:hover {{background:{hover};}}
     QPushButton#tool:checked {{background:{tint};}}
@@ -83,7 +84,9 @@ def style(c):
     QPushButton#segment:checked {{background:{tint};color:{accent};border:1px solid {gold};}}
     QLineEdit, QComboBox {{background:{field};border:1px solid {line};border-radius:7px;padding:6px 9px;}}
     QLineEdit:focus, QComboBox:focus {{border:1px solid {gold};}}
-    QComboBox QAbstractItemView {{background:{paper};selection-background-color:{tint};selection-color:{ink};}}
+    QComboBox::drop-down {{border:0;width:24px;}}
+    QComboBox QAbstractItemView {{background:{paper};border:1px solid {line};selection-background-color:{tint};selection-color:{ink};}}
+    QComboBox QAbstractItemView::item:disabled {{color:{muted};}}
     QToolTip {{background:{paper};color:{ink};padding:5px;border:1px solid {line};}}
     QSlider::groove:horizontal {{height:5px;background:{line};border-radius:2px;}}
     QSlider::sub-page:horizontal {{background:{gold};border-radius:2px;}}

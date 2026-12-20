@@ -7,14 +7,19 @@ import sys
 import time
 from pathlib import Path
 
+from auction import predict as math_predict
 from auction.bidding import (DEFAULT_LOW_SAMPLE_BID, LOW_SAMPLE_BIDS, selected_quantile,
                              DEFAULT_NORMAL_BID, NORMAL_BIDS, check_normal_bid,
                              DEFAULT_FINAL_BID_MODE, DEFAULT_MINIMUM_BID_SECONDS,
                              DEFAULT_FINAL_STOP_SECONDS, FINAL_BID_MODES, check_final_options,
                              DEFAULT_PUBLIC_STOP_SECONDS, check_public_stop)
 from .desktop import ForegroundChange, window_change
+from .opening import OpeningPreview
+from .preload import LiveModels
+from .public_preview import PublicPreview
 from .session import AGENT, ADJUSTMENTS, REJECTION_STAGES, Action, Match, ROOMS
 from auction.beta import Beta, summary as beta_summary
+from auction.metadata import LIVE_AGENTS, check_live_agent
 from .vision import ScreenReader
 
 NO_RECORD_NOTE = "不读写对局记录，仍可读取已有的本机模型和校准汇总"
@@ -158,20 +163,36 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
     if play and binding is not None:
         raise ValueError('自动操作必须使用前台校验')
     previous = None
-    last_rush, last_ready = None, False
-    def show_live(ready=False):
+    last_rush, last_ready, last_preview = None, False, None
+    preview = PublicPreview()
+    opening, last_opening, opening_seen = OpeningPreview(), "", 0.
+    def show_live(ready=False, frame=None):
         # A changed price can invalidate the last suggestion without a new
         # stage or an archive row. Tell the UI as soon as it needs a recheck.
-        nonlocal last_rush, last_ready
+        nonlocal last_rush, last_ready, last_preview, last_opening, opening_seen
         if not monitor or not monitor.emit:
             return
         if ready != last_ready:
             monitor.emit("ready", ready)
             last_ready = ready
+            if not ready:
+                last_preview = None
         data = match.rush if ready else None
         if data != last_rush:
             monitor.emit("rush", data)
             last_rush = data
+        # A price can change again while the whole screen is still unready.
+        # Keep publishing per-card observations independently of that flag.
+        cards = preview.observe(match, frame, ready)
+        if cards != last_preview:
+            monitor.emit("public_preview", cards)
+            last_preview = cards
+        order = opening.observe(match, frame, ready)
+        if opening.previous:
+            opening_seen = time.monotonic()
+        if order != last_opening:
+            monitor.emit("opening", order)
+            last_opening = order
 
     payment_state = None
     reported = set()
@@ -217,13 +238,26 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
             if monitor:
                 monitor.trace('已锁定游戏前台')
         window = current
-        frame = (binding or desk).capture(window,reader)
+        if (monitor and monitor.emit and not match.started and opening.probes < 2
+                and hasattr(reader, "opening_probe")):
+            # Never install this shortcut during the independent click recheck.
+            reader.opening_probe = partial(opening.probe, match=match)
+            try:
+                frame = (binding or desk).capture(window,reader)
+            finally:
+                reader.opening_probe = None
+        else:
+            frame = (binding or desk).capture(window,reader)
         if isinstance(frame, ForegroundChange):
             show_live()
             window = _recover_startup(desk, window, frame.current, reader, match, play, monitor)
             continue
         if frame is None:
-            show_live()
+            # The read-only binding returns no packet between WGC frames.
+            # A short polling interval must not grey out a verified view.
+            gap = binding and not binding.note and opening.previous
+            if not gap or time.monotonic() - opening_seen > .45:
+                show_live()
             match.last_rush_button = None
             note = (binding or desk).note
             if note:
@@ -233,20 +267,30 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                     if play:
                         monitor.trace('暂停读屏', note)
             continue
+        if frame.get("opening_only"):
+            # Menu-only reads are never a first/second observation for Match.
+            match.last_key = None
+            poll = .05
+            monitor.update("第 1 轮 · 线索购买 · 正在核实盘面")
+            show_live(frame=frame)
+            continue
         if monitor and play:
             monitor.observe_stage(frame.get('stage'))
         # The foreground capture already blocks for a brand-new frame. Keep
         # the short end-of-auction window for OCR and click rechecks.
+        phase = frame.get("stage")
         poll = .25
-        if play:
-            phase = frame.get("stage")
-            if phase in REJECTION_STAGES or phase == "最终拍卖":
-                poll = .015
-            elif phase == "线索拍卖" and match.public:
-                poll = .06
+        if play and (phase in REJECTION_STAGES or phase == "最终拍卖"):
+            poll = .015
+        elif phase == "线索购买" and frame.get("turn") == 1:
+            poll = .05 if not match.snapshot_ready else .12
+        elif phase == "线索拍卖" and monitor and monitor.emit:
+            poll = .05
+        elif phase == "线索拍卖" and play and match.public:
+            poll = .06
         action = match.observe(frame)
         restored = match.snapshot_ready and not last_ready
-        show_live(match.snapshot_ready)
+        show_live(match.snapshot_ready, frame)
         if play and monitor and match.decision_note:
             token = (match.turn, match.stage, match.decision_note)
             if token not in reported:
@@ -324,7 +368,7 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                 # Keep the changed price as read one. It cannot authorize a
                 # click without another matching read and a new recheck.
                 match.observe(fresh)
-            show_live()
+            show_live(frame=fresh)
             if fresh and fresh.get("stage") == "抢拍公示":
                 match.rush_closed = "notice"
             if fresh is None and monitor:
@@ -338,7 +382,7 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
                     reported.add(token)
             continue
         rechecked = match.observe(fresh)
-        show_live(match.snapshot_ready and rechecked == action)
+        show_live(match.snapshot_ready and rechecked == action, fresh)
         if rechecked != action:
             continue
         if not desk.click(window, action, read_at):
@@ -551,6 +595,7 @@ def return_to_lobby(desk, window, reader, match, monitor, *, convert):
 
 
 def collect(args, predict, writer_factory=None, *, emit=None, bind_stop=None):
+    check_live_agent(getattr(args, "agent", AGENT))
     from .desktop import Desktop
     from .status import Monitor
     from .window import BoundGame
@@ -601,6 +646,8 @@ def _panel_refresh(play, emit):
 
 
 def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=None):
+    agent = getattr(args, "agent", AGENT)
+    check_live_agent(agent)
     recording = getattr(args, "record", True)
     auto_match = args.play and getattr(args,"auto_match",False)
     convert = auto_match and getattr(args,"convert_rewards",False)
@@ -625,7 +672,7 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
     continuous = args.games==0
     limit = "不限局数" if continuous else f"最多 {args.games} 局"
     log = partial(_log, monitor)
-    log(f"数学估价 · {args.room} · {limit} · F8 停止 · "
+    log(f"数学估价 · {agent} · {args.room} · {limit} · F8 停止 · "
         "简体中文、16:9 绝区零原生客户端")
     log(f"常规终拍 · {normal_bid.upper()} 扣除入场费与已付费用，向下取到合法档位")
     log("低样本终拍 · " + ("暂停付款" if low_sample_bid == "pause" else
@@ -662,6 +709,7 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
         log("数据采集已开启 · 本机保存对局及结算棋盘小图 · 结算时请将鼠标移出棋盘")
     else:
         log("数据采集已关闭 · 实时估价和建议仅供本次查看，历史记录不会更新")
+    models = LiveModels(ROOMS[args.room][0], agent) if predict is math_predict else None
     try:
         for index in (count() if continuous else range(args.games)):
             if desk.abort.is_set():
@@ -693,11 +741,12 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
             reader.public_bid = bool(public_cap)
             writer = writer_factory(play=args.play) if recording or emit else discard_event
             archive = getattr(writer, "path", None) if recording else None
-            beta = Beta.live(ROOMS[args.room][0], AGENT,
-                             archive=archive if isinstance(archive, Path) else None)
+            archive = archive if isinstance(archive, Path) else None
+            beta = (models.begin(writer, archive) if models else
+                    Beta.live(ROOMS[args.room][0], agent, archive=archive))
             match = Match(partial(predict, use_ai=False), _publish(writer, emit) if emit else writer, args.room,
                           args.max_bid if args.max_bid is not None else 20_000_000,
-                          args.clue_budget,auto_match=auto_match,public_bid_cap=public_cap,
+                          args.clue_budget,agent=agent,auto_match=auto_match,public_bid_cap=public_cap,
                           public_stop_seconds=public_stop,
                           normal_bid=normal_bid, low_sample_bid=low_sample_bid, play=args.play, beta=beta,
                           final_bid_mode=final_mode, minimum_bid_seconds=minimum_seconds,
@@ -734,9 +783,13 @@ def run_batch(args,predict,writer_factory,desk,binding=None,monitor=None,*,emit=
                 break
             if not match.settled and not (continuous and binding):
                 break
+            if models and (continuous or index+1 < args.games):
+                models.exported(writer)
             if auto_match and not return_to_lobby(desk,window,reader,match,monitor,convert=convert):
                 break
     finally:
+        if models:
+            models.close()
         if reader is not None:
             reader.close()
 
@@ -752,6 +805,7 @@ def main():
     recording.add_argument("--no-record", dest="record", action="store_false",
                            help=f"关闭实时采集，{NO_RECORD_NOTE}")
     parser.add_argument("--room", choices=ROOMS, default="新贵场")
+    parser.add_argument("--agent", choices=LIVE_AGENTS, default=AGENT, help="实时代理人")
     parser.add_argument("--foreground-only",action="store_true",help="改用前台桌面截图，须移开遮挡游戏的其他窗口")
     parser.add_argument("--auto-match",action="store_true",help="自动匹配、准备、结算返回，按局数继续，每局消耗入场费")
     parser.add_argument("--convert-rewards",action="store_true",help="自动匹配模式下将本次获拍可选物品全部转成竞拍硬币")
@@ -795,9 +849,9 @@ def main():
     if args.replay:
         print(f"离线回放 · 不点击，{NO_RECORD_NOTE}")
         limit = args.max_bid if args.max_bid is not None else 20_000_000
-        beta = Beta.load(ROOMS[args.room][0], AGENT)
+        beta = Beta.load(ROOMS[args.room][0], args.agent)
         match = Match(partial(predict, use_ai=False), discard_event,
-                      args.room, limit, args.clue_budget, normal_bid=args.normal_bid,
+                      args.room, limit, args.clue_budget, agent=args.agent, normal_bid=args.normal_bid,
                       low_sample_bid=args.low_sample_bid, beta=beta,
                       final_bid_mode=args.final_bid_mode, minimum_bid_seconds=args.minimum_bid_seconds,
                       final_stop_seconds=args.final_stop_seconds)

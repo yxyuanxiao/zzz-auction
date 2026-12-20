@@ -17,7 +17,7 @@ from . import intervals
 SCHEMA = 1
 STATE = ('room','agent','round','items','known','complete_cats','complete_grades','revealed_ids',
          'category_reveals','category_counts','group_facts','partial','spent','options','costs',
-         'extremes','z_preview','item_memory','likely_complete_cats')
+         'extremes','z_preview','item_memory','likely_complete_cats','skill_categories')
 RESULT = ('mean','median','low','p25','p37_5','high','bid_cap','effective_samples','mode','warnings','ranking',
           'deductions','engine','packing','layout','candidates','normal_bid','low_sample_caps','low_sample_bid','beta',
           'calibrated_interval')
@@ -44,6 +44,7 @@ class Collector:
         self.closed = False
         self.settled = False
         self.export_failed = False
+        self.history_builder = None
 
     def __call__(self, match_id, state, result, actual=None, bid=None, **extra):
         if self.closed or self.settled or (self.match_id and self.match_id != match_id):
@@ -88,7 +89,7 @@ class Collector:
             _record(self.path,self.match_id,{}, {},source='screen',event='stop',
                     schema=SCHEMA,seq=self.events,reason=str(reason)[:180],policy='math')
         try:
-            info = rebuild(self.path)
+            info = rebuild(self.path, history_builder=self.history_builder)
         except OSError as exc:
             self.export_failed = True
             return f'已保存原始记录，数据整理失败，可重新运行 python -m auction dataset。{exc}'
@@ -98,9 +99,13 @@ class Collector:
                 f"未结算 {info['incomplete']} 局 · 异常 {info['rejected']} 局")
 
 
-def _rows(stream):
+def _rows(stream, *, limit=None, stop=None):
     offset = 0
     for n,line in enumerate(stream,1):
+        # An opening calibration sees only the complete rows that existed
+        # before this game, even if new observations arrive while it runs.
+        if (limit is not None and offset + len(line) > limit) or (stop and stop.is_set()):
+            return
         try:
             row = json.loads(line)
             if not isinstance(row,dict) or not isinstance(row.get('match_id'),str):
@@ -118,14 +123,14 @@ def read_rows(path):
                 yield n,row
 
 
-def _matches(path, failed):
+def _matches(path, failed, *, limit=None, stop=None):
     """Index contiguous runs by byte offset and count, then load one match at a time."""
     if not path.exists():
         return
     groups = defaultdict(list)
     with path.open('rb') as stream:
         previous = None
-        for n,offset,row in _rows(stream):
+        for n,offset,row in _rows(stream, limit=limit, stop=stop):
             if row is None:
                 failed.append(n)
             mid = (row['match_id'] if row and row.get('source')=='screen'
@@ -138,6 +143,8 @@ def _matches(path, failed):
             previous = mid
         # Match IDs may reappear after other games, bad lines or manual records.
         for mid,runs in groups.items():
+            if stop and stop.is_set():
+                return
             rows = []
             for offset,count in runs:
                 stream.seek(offset)
@@ -306,7 +313,7 @@ def _write_rows(stream, rows):
         stream.write(json.dumps(row,ensure_ascii=False,allow_nan=False)+'\n')
 
 
-def _export(path, folder):
+def _export(path, folder, *, history_builder=None):
     failed = []
     intervals_seen = intervals.Scores()
     status = Counter()
@@ -324,6 +331,8 @@ def _export(path, folder):
             _write_rows(observations,snapped)
             _write_rows(choices,cards)
             if snapped:
+                if history_builder is not None:
+                    history_builder.add(mid, rows, snapped)
                 intervals_seen.add(snapped[-1])
                 label = _board_label(rows,snapped,report)
                 if label:
@@ -344,14 +353,14 @@ def _export(path, folder):
                 damaged_lines=failed,profiles=[dict(room=r,agent=a,**c) for (r,a),c in profiles.items()])
 
 
-def rebuild(path=LOG):
+def rebuild(path=LOG, *, history_builder=None):
     """Stage all output before replacing any files. Leave the source log untouched."""
     path = Path(path)
     target = path.parent/'dataset'
     target.mkdir(parents=True,exist_ok=True)
     with TemporaryDirectory(dir=target) as temp:
         folder = Path(temp)
-        summary = _export(path,folder)
+        summary = _export(path,folder,history_builder=history_builder)
         (folder/'summary.json').write_text(
             json.dumps(summary,ensure_ascii=False,allow_nan=False,indent=2)+'\n',encoding='utf8')
         for name in ('samples.jsonl','decisions.jsonl','boards.jsonl','quality.jsonl',intervals.FILENAME,'summary.json'):
@@ -382,5 +391,6 @@ def board_training_examples(path, room, agent):
         if samples and (report['room'],report['agent'])==(room,agent):
             label = _board_label(rows,samples,report)
             if label:
+                first = next(row["ts"] for row in rows if row.get("event") == "snapshot")
                 for sample in samples:
-                    yield dict(sample,label=label)
+                    yield dict(sample,label=label,observed_at=first)

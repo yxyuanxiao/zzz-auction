@@ -115,6 +115,23 @@ class BetaTests(TestCase):
                     build(archive, ROOM, ROLE, self.path)
                 self.assertEqual(self.path.read_bytes(), b"previous")
 
+    def test_pool_round_trip_matches_live_rates_without_game_ids(self):
+        from auction.confidence_beta import predict as confidence
+        archive = self.path.with_name("matches.jsonl")
+        r = dict(mean=1250000, median=1200000, low=750000, high=1800000,
+                 effective_samples=60, warnings=[])
+        for i in range(21):
+            writer = Collector(path=archive)
+            writer(f"private-game-{i}", STATE, r)
+            writer(f"private-game-{i}", STATE, r, actual=1000000 if i%3 else 700000)
+        with patch("builtins.print"):
+            build(archive, ROOM, ROLE, self.path, last=5)
+        saved = Beta.load(ROOM, ROLE, path=self.path)
+        live = Beta.load(ROOM, ROLE, path=self.path, archive=archive)
+        self.assertNotIn("private-game-", self.path.read_text(encoding="utf8"))
+        self.assertEqual(confidence(STATE, r, saved.history), confidence(STATE, r, live.history))
+        self.assertEqual(confidence(STATE, r, saved.history)["pool_support"], 21)
+
     def test_live_stage_refresh_no_change_to_clicks_or_math(self):
         rows = []
         writer = Collector(persist=False)

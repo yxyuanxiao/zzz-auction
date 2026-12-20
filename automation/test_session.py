@@ -43,6 +43,30 @@ class SessionTests(unittest.TestCase):
 
         self.match = Match(predict, save, max_bid=1_500_000, clue_budget=3000)
 
+    def test_unsupported_agent_rejected_before_opening_desktop(self):
+        from .__main__ import collect
+        with self.assertRaisesRegex(ValueError, "仅支持叶瞬光"):
+            Match(self.match.predict, Mock(), agent="雅")
+        with patch("automation.desktop.Desktop") as desktop:
+            with self.assertRaisesRegex(ValueError, "仅支持叶瞬光"):
+                collect(SimpleNamespace(agent="卡芙卡"), self.match.predict)
+            desktop.assert_not_called()
+
+    def test_only_first_three_shops_wait_for_skill(self):
+        for turn in (1, 2, 3, 4):
+            with self.subTest(turn=turn):
+                m = Match(self.match.predict, Mock(), agent="叶瞬光", play=True)
+                start = dict(purchase(turn), shop_seconds=27)
+                action = stable(m, start)
+                if turn < 4:
+                    self.assertIsNone(action)
+                    self.assertIn("品类揭示", m.decision_note)
+                    action = stable(m, dict(start, shop_seconds=24))
+                self.assertEqual(action.clue, 8002)
+                self.assertEqual(m.state["agent"], "叶瞬光")
+                if turn < 4:
+                    self.assertIsNone(stable(m, dict(start, shop_seconds=23, own_category_banner=True)))
+
     def test_requires_repeated_read_and_never_buys_twice(self):
         m = self.match
         self.assertIsNone(m.observe(purchase()))

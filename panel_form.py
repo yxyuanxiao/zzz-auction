@@ -2,15 +2,57 @@
 from dataclasses import asdict
 
 from PySide6.QtCore import Qt, QSignalBlocker
-from PySide6.QtWidgets import QButtonGroup, QLineEdit, QSlider
+from PySide6.QtWidgets import QButtonGroup, QComboBox, QLabel, QLineEdit, QSlider
 
 from auction.bidding import (LOW_SAMPLE_BIDS, MAX_BID_SECONDS, MAX_PUBLIC_STOP_SECONDS, MIN_BID_SECONDS,
                              MIN_FINAL_STOP_SECONDS, MIN_PUBLIC_STOP_SECONDS, NORMAL_BIDS)
+from auction.metadata import AGENTS, DATA, LIVE_AGENTS
 from panel_settings import FLOWS, Settings
-from panel_widgets import Page, Toggle, box, button, line, row
+from panel_widgets import Page, Toggle, box, button, icon, line, row
 
 
 AUTO_FIELDS = ("public_bid_cap", "public_stop_seconds", "max_bid", "final_stop_seconds")
+
+
+def agent_picker(stack, ui):
+    """Use the same catalogue and live capability checks on both pages."""
+    picker = QComboBox()
+    picker.setAccessibleName("代理人")
+    picker.setCursor(Qt.PointingHandCursor)
+    picker.setFixedWidth(184)
+    arrow = QLabel(picker)
+    arrow.setAttribute(Qt.WA_TransparentForMouseEvents)
+    arrow.setPixmap(icon("down", ui.c["muted"], 16).pixmap(16, 16))
+    arrow.setAlignment(Qt.AlignCenter)
+    arrow.setFixedWidth(30)
+    picker.setLayout(row(None, arrow))
+    picker.setMaxVisibleItems(8)
+    picker.setDisabled(ui.busy)
+    for name in sorted(AGENTS, key=lambda a: a not in LIVE_AGENTS):
+        enabled = name in LIVE_AGENTS
+        picker.addItem(name if enabled else f"{name}  ·  暂未支持", name)
+        if not enabled:
+            picker.model().item(picker.count() - 1).setEnabled(False)
+    picker.setCurrentIndex(picker.findData(ui.settings.agent))
+    skills = {s["id"]: s for s in DATA["skills"]}
+    badge = ui.badge("", "blue", "sky")
+    hint = ui.tip("")
+    stack.addLayout(row(ui.title("代理人"), badge, None, picker))
+    stack.addWidget(hint)
+    stack.addWidget(line())
+
+    def refresh():
+        name = picker.currentData()
+        if name in LIVE_AGENTS:
+            selected = skills[AGENTS[name]]
+            badge.setText(selected["name"])
+            hint.setText("前 3 轮各揭示一个不同品类的全部轮廓与品质。"
+                         if name == "叶瞬光" else selected["effect"])
+            hint.setToolTip(selected["effect"])
+
+    refresh()
+    picker.currentIndexChanged.connect(refresh)
+    return picker
 
 
 class Preferences(Page):
@@ -35,6 +77,7 @@ class Preferences(Page):
             col.addWidget(ui.tip(sub))
             stack.addLayout(row((details,1),widget))
             stack.addWidget(line())
+        self.fields["agent"] = agent_picker(stack, ui)
         self.segments(stack, "room", (("新贵场", "新贵场   5 万"), ("富豪场", "富豪场   10 万")))
         self.number(stack, "games", "运行局数", "0 表示不限局数，F8 停止")
         stack = self.card(ui.title("出价与线索"), ui.tip("原始币数  ·  0 关闭对应付款"))
@@ -88,6 +131,8 @@ class Preferences(Page):
                 field.idClicked.connect(self.changed)
                 for b in field.buttons():
                     b.setDisabled(ui.busy)
+            elif isinstance(field, QComboBox):
+                field.currentIndexChanged.connect(self.changed)
             elif isinstance(field, QLineEdit):
                 field.setDisabled(ui.busy)
                 field.textChanged.connect(self.changed)
@@ -158,6 +203,8 @@ class Preferences(Page):
         for key, field in self.fields.items():
             if isinstance(field, QButtonGroup):
                 data[key] = field.checkedId() if key == "flow" else field.checkedButton().property("choice")
+            elif isinstance(field, QComboBox):
+                data[key] = field.currentData()
             else:
                 data[key] = field.text() if isinstance(field,QLineEdit) else field.isChecked()
         try:

@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from auction.bidding import (DEFAULT_FINAL_BID_MODE, DEFAULT_FINAL_STOP_SECONDS, DEFAULT_LOW_SAMPLE_BID,
                              DEFAULT_MINIMUM_BID_SECONDS, DEFAULT_NORMAL_BID, DEFAULT_PUBLIC_STOP_SECONDS,
                              LOW_SAMPLE_BIDS, check_final_options, check_normal_bid, check_public_stop)
+from auction.metadata import LIVE_AGENTS, check_live_agent
 
 
 # IDs are shared with the interactive console and persisted in panel_settings.json.
@@ -51,6 +52,7 @@ class Settings:
     final_stop_seconds: int = DEFAULT_FINAL_STOP_SECONDS
     public_stop_seconds: int = DEFAULT_PUBLIC_STOP_SECONDS
     normal_bid: str = DEFAULT_NORMAL_BID
+    agent: str = LIVE_AGENTS[0]
 
     def __post_init__(self):
         for flag in (self.play, self.record, self.topmost, self.dark, self.compact):
@@ -58,6 +60,7 @@ class Settings:
                 raise ValueError("自动操作、数据采集、窗口置顶和深色模式必须是开关值。")
         if self.room not in ("新贵场", "富豪场"):
             raise ValueError("场次请选择新贵场或富豪场。")
+        check_live_agent(self.agent)
         check_normal_bid(self.normal_bid)
         if type(self.low_sample_bid) is not str or self.low_sample_bid not in LOW_SAMPLE_BIDS:
             raise ValueError("低样本终拍请选择暂停、P10、P25 或 P50。")
@@ -83,7 +86,7 @@ class Settings:
     def to_args(self):
         """Preserve inactive preferences without authorizing any manual-mode payment."""
         return argparse.Namespace(
-            play=self.play, record=self.record, room=self.room, games=self.games,
+            play=self.play, record=self.record, room=self.room, games=self.games, agent=self.agent,
             # Match also checks this budget for manual personal-clue recommendations.
             clue_budget=self.clue_budget,
             normal_bid=self.normal_bid,
@@ -119,6 +122,7 @@ def load_settings(path):
         if isinstance(data, dict):
             # Only fill fields absent in earlier releases. Reject a partial
             # mode/threshold pair rather than starting with a different timer.
+            data.setdefault("agent", Settings.agent)
             data.setdefault("normal_bid", Settings.normal_bid)
             data.setdefault("low_sample_bid", Settings.low_sample_bid)
             data.setdefault("final_stop_seconds", Settings.final_stop_seconds)

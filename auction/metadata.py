@@ -11,6 +11,15 @@ if not CATALOG.is_file():
 DATA = json.loads(CATALOG.read_bytes())
 CLUES = {c['id']: c for c in DATA['clues']}
 AGENTS = {a['name']: a['skill'] for a in DATA['agents']}
+# The manual calculator has a larger catalogue than the live recognizer.
+LIVE_AGENTS = ('叶瞬光',)
+
+
+def check_live_agent(agent):
+    if type(agent) is not str or agent not in LIVE_AGENTS:
+        raise ValueError('实时读屏当前仅支持' + '、'.join(LIVE_AGENTS) + '，请核对代理人。')
+
+
 ROOMS = {0: (80000, 20000), 50000: (250000, 250000), 100000: (600000, 500000)}
 GRADES = 'CBASZ'
 CATS = ['战术装备', '珠宝饰品', '音像文件', '收藏纪念', '日用服饰', '工业物资']

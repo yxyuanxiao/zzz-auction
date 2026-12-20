@@ -1,6 +1,7 @@
 """Read-only Beta forecast of the highest rival quote, conditional on play so far."""
 from math import isfinite
 
+from .bidding import SAMPLE_WARNING
 from .dividends import break_even_bid, share
 from .metadata import ROOMS
 from .rush import MIN_NEIGHBOURS, PHASES, WIDTH, _valid_bid, market
@@ -72,6 +73,17 @@ def predict(state, result, stage=None, final=None, own_bid=None, *, last_round=N
     mid = result.get("median")
     if type(mid) not in (int, float) or not 0 < mid < 100_000_000 or not isfinite(mid):
         return missing("缺少有效箱值估计")
+    spent = state.get("spent")
+    # High confirmed quotes often have too few analogues. Preserve a
+    # deterministic what-if, separate from any forecast of further raises.
+    if (floor is not None and type(spent) is int and spent >= 0 and type(mid) is int
+            and (not result.get("warnings") or result["warnings"] == [SAMPLE_WARNING])):
+        cost = room + spent
+        data["at_quote"] = scenario = dict(net=share(floor + room, mid) - cost,
+                                           break_even_bid=break_even_bid(mid, room, cost))
+        high = result.get("high")
+        if type(high) is int and mid <= high < 100_000_000:
+            scenario["high_net"] = share(floor + room, high) - cost
     try:
         import numpy as np
         model = market(room)
@@ -115,7 +127,6 @@ def predict(state, result, stage=None, final=None, own_bid=None, *, last_round=N
         # This is a pass scenario, not a promised payout. An already leading
         # player cannot voluntarily retract the bid. Do not double-count a
         # possible 1P rush fee as part of a rival's expense.
-        spent = state.get("spent")
         if (held is None and type(spent) is int and spent >= 0
                 and (turn != 5 or not caveat)):
             costs = model.rush_cost if closed == "possible_payment" else model.wait_cost

@@ -27,6 +27,15 @@ def only(values):
     return int(values[0]) if len(values) and np.ptp(values)==0 else None
 
 
+def confirmed_skill_categories(state):
+    """Only a verified 1P skill can consume a draw, at most one per opening."""
+    names = state.get('skill_categories')
+    if state.get('agent', '叶瞬光') != '叶瞬光' or not isinstance(names, (tuple, list)):
+        return set()
+    cats = {cat for cat in CATS if cat in names}
+    return cats if len(cats) <= min(state.get('round', 1), 3) else set()
+
+
 class Redundancy:
     """A reason describes what the player can derive, not a guessed value."""
     def __init__(self,state,e):
@@ -61,6 +70,11 @@ class Redundancy:
             self.data['收藏纪念']['count'] = '技能已告知收藏纪念件数'
             if turn>=2:
                 reveals.add(7003)
+        for cat in confirmed_skill_categories(state):
+            # The receipt rules out buying the same outline again. OCR
+            # still needs independent support for membership and counts.
+            self.data[cat].update(dict.fromkeys(('shape','quality'),
+                                                f'叶瞬光技能已揭示{cat}轮廓和品质'))
         if skill==8 and turn>=4:
             reveals.add(1002)
         if skill==10:

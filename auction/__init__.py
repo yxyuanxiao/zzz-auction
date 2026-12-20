@@ -19,6 +19,7 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
     from .information import rank
     from .packing import prepare
     from .averages import describe
+    from .ye_skill import describe as describe_categories
 
     state = dict({'room':50000,'agent':'叶瞬光','round':1}, **state)
     room = state['room']
@@ -32,6 +33,7 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
     parts = {} if beta is not None else None
     scoring = {} if state.get('options') else None
     prepare(e)
+    describe_categories(e)
     e.deductions.extend(describe(e,whole=True))
     warnings = []
     low_sample_final = False
@@ -74,7 +76,7 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
         if not stats['feasible']:
             warnings.append('采样未找到可验证的整盘组合，请复核位置及线索')
             cap = 0
-    result = dict(engine='math-v3.5',deductions=e.deductions,packing=e.packing,layout=e.layout,
+    result = dict(engine='math-v3.6',deductions=e.deductions,packing=e.packing,layout=e.layout,
                   mean=round(float(y.mean())),median=median,low=low,p25=safe,p37_5=middle,high=high,
                   normal_bid=DEFAULT_NORMAL_BID,
                   bid_cap=cap,mode=mode,ai=None,warnings=warnings,

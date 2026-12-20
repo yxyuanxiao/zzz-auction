@@ -23,21 +23,45 @@ def _entries(snap):
             yield {}, offer
 
 
+def public_hint(preview):
+    if not preview:
+        return ""
+    if preview["order"]:
+        slots = "  ›  ".join(f"{slot} 号" for slot in preview["order"])
+        return f"参考顺序  {slots}" + ("  ·  按上次盘面" if preview["initial"] else "")
+    for card in preview["cards"]:
+        if card.get("leading"):
+            state = "已获得" if card.get("confirmed") else "暂时领先，等待竞拍结果"
+            return f"{card['slot']} 号{state}"
+    return ""
+
+
 def _details(card, offer):
     if offer.get("confirmed"):
-        return "已获得", "本轮已取得这条线索", False
+        return "已获得", "本轮已取得这条线索", False, None
     if offer.get("leading"):
-        return "领先", "等待竞拍结果", False
+        return "领先", "等待竞拍结果", False, None
     if offer.get("closing") or offer.get("locked"):
-        return "—", "当前不可选", False
+        return "—", "当前不可选", False, None
     if card.get("redundant") or card.get("reason"):
-        return "重复", card.get("reason") or "已知信息可以推出，跳过。", False
+        return "重复", card.get("reason") or "已知信息可以推出，跳过。", False, None
     cost, score = card.get("cost"), card.get("score")
+    if card.get("over"):
+        if card.get("estimate"):
+            return "可能超限", "下一口报价待核实", False, None
+        return "超上限", "下一口超过公共线索单张上限", False, None
+    if card.get("estimate"):
+        return "≈" + money(score, True), f"预计减少 {money(card['gain'])}    报价待核", score > 0, card.get("basis")
+    if card.get("waiting"):
+        return "—", f"预计减少 {money(card['gain'])}    等待报价", False, card.get("basis")
     if (offer.get("slot") not in (1, 2, 3)
             or type(cost) is not int or cost <= 0 or cost != offer.get("cost")
             or offer.get("quote_verified") is False or type(score) is not int):
-        return "—", "等待核实报价和评分", False
-    return money(score, True), f"预计减少 {money(card.get('gain'))}    成本 {money(cost)}", score > 0
+        return "—", "等待核实报价和评分", False, None
+    tag = card.get("skill")
+    prefix = f"{tag}  ·  " if tag else ""
+    detail = f"{prefix}预计减少 {money(card.get('gain'))}    成本 {money(cost)}"
+    return money(score, True), detail, score > 0, card.get("basis")
 
 
 class LiveClues(QFrame):
@@ -71,36 +95,40 @@ class LiveClues(QFrame):
             self.rows.append((tag, name, score, detail))
         self.refresh({}, False)
 
-    def refresh(self, snap, current):
-        self.heading.setText("线索优先级" if current else "上次线索")
-        if not current:
+    def refresh(self, snap, current, preview=None):
+        live = current or bool(preview)
+        self.heading.setText("线索优先级" if live else "上次线索")
+        if not live:
             self.note.set_value("等待读取当前画面，暂不提供购买建议", "muted")
-        elif self.public and snap.get("stage") == "线索拍卖":
+        elif self.public and (preview or snap.get("stage") == "线索拍卖"):
             self.note.set_value(self.public, "blue")
+        elif preview:
+            self.note.set_value("按下一口报价排序，≈ 为参考分，出价前请核价。", "blue")
         else:
             self.note.set_value("按评分从高到低排列，购买前还需核对预算和报价。", "muted")
-        entries = _entries(snap)
+        entries = ((c, c) for c in preview["cards"]) if preview else _entries(snap)
         for index, (tag, name, score, detail) in enumerate(self.rows, 1):
             card, offer = next(entries, ({}, {}))
             slot = offer.get("slot")
             key = card.get("id") or offer.get("id")
             title = card.get("text") or (clue_name(key) if key else "")
             positive = False
-            if not current:
+            basis = None
+            if not live:
                 amount, note = "—", "等待核实当前线索和报价"
             elif title:
-                amount, note, positive = _details(card, offer)
+                amount, note, positive, basis = _details(card, offer)
             else:
                 amount, note = "—", "等待核实卡位和价格"
-            tone = "good" if positive else "muted"
-            fill = "mild" if positive else "field"
-            tag.setText(f"{slot} 号" if slot in (1, 2, 3) else f"#{index}" if current and card else "—")
+            tone, fill = ("good", "mild") if positive else ("muted", "field")
+            if (positive and card.get("estimate")) or (preview and card.get("leading")):
+                tone, fill = "blue", "sky"
+            tag.setText(f"{slot} 号" if slot in (1, 2, 3) else f"#{index}" if live and card else "—")
             if tag.property("tone") != tone:
                 tag.setProperty("tone", tone)
                 tag.setStyleSheet(f"color:{self.colors[tone]};background:{self.colors[fill]};"
                                   "font-size:12px;font-weight:700;border-radius:6px;")
                 score.setStyleSheet(f"color:{self.colors[tone]};font-size:14px;font-weight:700;")
-            name.set_value(title.rstrip("。") or "线索待识别", "ink" if title and current else "muted")
+            name.set_value(title.rstrip("。") or "线索待识别", "ink" if title and live else "muted")
             score.setText(amount)
-            basis = card.get("basis") if current else None
             detail.set_value(note, tooltip=f"{note}。{basis}" if basis else None)
