@@ -1,7 +1,7 @@
 """Moving public prices, with a simulated desktop and no persistent collector."""
 from copy import deepcopy
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from auction import predict
 from auction.card_order import order_key, reprice
@@ -66,6 +66,32 @@ class PublicPreviewTests(TestCase):
         self.assertNotIn("cost", cards[1]["cards"][1])
         self.assertEqual(cards[2]["cards"][0]["cost"], 5200)
         self.assertEqual(self.desk.abort.wait.call_args_list[1].args, (.05,))
+
+    def test_bound_capture_waits_between_packets_but_clears_on_loss_or_timeout(self):
+        for last, note in ((.43, "窗口已最小化"), (.78, "")):
+            with self.subTest(note=note), patch("automation.__main__.time.monotonic", return_value=0) as clock:
+                match = Match(estimate, Mock(), play=False)
+                stable(match, purchase())
+                desk, binding = Mock(), Mock(note="")
+                binding.target.return_value = (1, 1)
+                frames = [(0, market()), (.05, None), (.16, market()), (.22, None),
+                          (.32, market(5200)), (.38, None), (last, None)]
+                def capture(*args):
+                    when, frame = frames.pop(0)
+                    clock.return_value = when
+                    if not frames:
+                        binding.note = note
+                    return frame
+                binding.capture.side_effect = capture
+                desk.abort.wait.side_effect = lambda _: not frames
+                events = []
+                monitor = Monitor(False, False)
+                monitor.emit = lambda k, v: events.append((clock.return_value, k, v))
+                live(None, match, False, desk=desk, binding=binding, monitor=monitor)
+                self.assertEqual([(t, v) for t,k,v in events if k == "ready"], [(.16, True), (.32, False)])
+                self.assertEqual([(t, v and v["order"]) for t,k,v in events if k == "public_preview"],
+                                 [(.16, [1, 2]), (.32, [2, 1]), (last, None)])
+                desk.click.assert_not_called()
 
     def test_auction_opens_in_motion_without_a_stable_auction_snapshot(self):
         for play in (True, False):

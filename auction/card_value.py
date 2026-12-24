@@ -48,6 +48,8 @@ class Draws:
         self.y = y[self.indices]
         self.mass = mass[order] / len(y)
         self.error = np.abs(self.y - np.median(y))
+        self.decision = None
+        self.last_ev = 0
 
     def gain(self, x, probability=None):
         """Each row is one source board with one or more possible answers.
@@ -55,6 +57,7 @@ class Draws:
         Omitted probability (e.g. a reveal with no new fields) earns zero.
         The matrix holds joint mass of a board and an observable answer bin.
         """
+        self.last_ev = 0
         if probability is None:
             x = np.asarray(x)[:, None]
             probability = np.ones_like(x, dtype=float)
@@ -72,6 +75,8 @@ class Draws:
         width = int(bins.max()) + 1
         joint = np.bincount(width*rows + bins, mass,
                             minlength=width*len(self.y)).reshape(len(self.y),width)
+        if self.decision is not None:
+            self.last_ev = self.decision.evaluate(joint)
         return self._reduction(joint)
 
     def _reduction(self, joint):

@@ -165,11 +165,11 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
     previous = None
     last_rush, last_ready, last_preview = None, False, None
     preview = PublicPreview()
-    opening, last_opening, opening_seen = OpeningPreview(), "", 0.
+    opening, last_opening, cards_seen = OpeningPreview(), "", 0.
     def show_live(ready=False, frame=None):
         # A changed price can invalidate the last suggestion without a new
         # stage or an archive row. Tell the UI as soon as it needs a recheck.
-        nonlocal last_rush, last_ready, last_preview, last_opening, opening_seen
+        nonlocal last_rush, last_ready, last_preview, last_opening, cards_seen
         if not monitor or not monitor.emit:
             return
         if ready != last_ready:
@@ -188,8 +188,8 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
             monitor.emit("public_preview", cards)
             last_preview = cards
         order = opening.observe(match, frame, ready)
-        if opening.previous:
-            opening_seen = time.monotonic()
+        if opening.previous or preview.previous:
+            cards_seen = time.monotonic()
         if order != last_opening:
             monitor.emit("opening", order)
             last_opening = order
@@ -253,10 +253,10 @@ def live(reader, match, play, *, desk=None, window=None, binding=None, monitor=N
             window = _recover_startup(desk, window, frame.current, reader, match, play, monitor)
             continue
         if frame is None:
-            # The read-only binding returns no packet between WGC frames.
-            # A short polling interval must not grey out a verified view.
-            gap = binding and not binding.note and opening.previous
-            if not gap or time.monotonic() - opening_seen > .45:
+            # The read-only binding may deliver frames only every 160 ms.
+            # Ignore brief empty polls, never a loss notification or a new frame.
+            gap = binding and not binding.note and (opening.previous or preview.previous)
+            if not gap or time.monotonic() - cards_seen > (.35 if preview.previous else .45):
                 show_live()
             match.last_rush_button = None
             note = (binding or desk).note

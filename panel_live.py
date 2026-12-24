@@ -5,6 +5,7 @@ from PySide6.QtWidgets import QVBoxLayout
 from auction.bidding import selected_quantile
 from auction.receipts import verified_bid
 from auction.rush import PHASES
+from auction.tail_signal import note as tail_note
 from panel_history import calibrated_interval
 from panel_live_clues import LiveClues, public_hint
 from panel_live_rush import LiveRush
@@ -106,7 +107,8 @@ class LivePage(Page):
             head.setSpacing(6)
             self.status = _field(ui, head, size=15, bold=True)
         self.advice = _field(ui, head, size=13, bold=True, lines=2, elide=Qt.ElideMiddle)
-        self.info = _field(ui, head, size=12, color="muted")
+        self.info = _field(ui, head, size=12, color="muted", elide=Qt.ElideMiddle)
+        self.tail = _field(ui, head, size=12, color="blue", bold=True, lines=2)
         if self.small:
             head.addWidget(line())
             for name in ("estimate", "cap"):
@@ -184,9 +186,12 @@ class LivePage(Page):
         quantile = selected_quantile(result)
         paused = bool(result.get("warnings") and not quantile)
         self._read_status(ui, current, paused, preview)
+        hint_text = tail_note(snap) if ready else ""
+        self.tail.setVisible(bool(hint_text))
+        self.tail.set_value(hint_text, tooltip=hint_text + "。P75 是模拟箱值的第 75 百分位。仅在最后读到第 2 轮线索且高价模拟占比至少两成时显示该情景。")
         changed = self._last_snap is not snap or (current, ready) != self._current
-        hint = ui.live_rush if ready else None
-        if self.rush and (changed or hint != self._hint):
+        hint = ui.live_rush if ready and not ui.public_settling else None
+        if self.rush and hint != self._hint:
             self.rush.refresh(hint)
         self._hint = hint
         if self.clues and (changed or self._preview != preview):
@@ -197,13 +202,20 @@ class LivePage(Page):
         self._last_snap, self._current = snap, (current, ready)
         if self.final:
             self.final.refresh(ui, current)
+        # A new card price doesn't change the most recently verified board.
+        # Keep the two tiles labelled as references throughout the auction.
+        public = current and phase[0] == "线索拍卖"
         estimate = "箱值 P50" if self.small else "整箱估价  ·  P50"
-        self.estimate[0].set_value(estimate if ready else "上次估价  ·  P50")
-        self.estimate[1].set_value(money(result.get("median")), "ink" if ready else "muted")
-        self.cap[0].set_value(bid_cap_label(result, quantile) if ready else "上次数学上限")
+        limit_label = bid_cap_label(result, quantile)
+        if public:
+            limit_label = "上次" + limit_label
+        self.estimate[0].set_value(estimate if ready and not public else "上次估价  ·  P50")
+        self.estimate[1].set_value(money(result.get("median")), "ink" if ready or public else "muted")
+        self.cap[0].set_value(limit_label if ready or public else "上次数学上限")
         cap = result.get("bid_cap")
         self.cap[1].set_value("暂停付款" if paused else "暂不出价" if cap == 0 else money(cap),
-                              "muted" if not ready else "bad" if paused else "accent" if quantile else "good")
+                              "bad" if paused and (ready or public) else "muted" if public or not ready
+                              else "accent" if quantile else "good")
         beta = result.get("beta") or {}
         if self.small:
             self._compact_data(result, beta)
@@ -217,7 +229,7 @@ class LivePage(Page):
         if self._forecast_key != beta:
             self.forecast.refresh(ui, beta)
             self._forecast_key = beta
-        self._details(ui, snap)
+        self._details(ui, snap, ready and not public)
 
     def _read_status(self, ui, current, paused, preview):
         result, settings = ui.snap["result"], ui.settings
@@ -227,22 +239,22 @@ class LivePage(Page):
             self.advice.set_value("上次拍前快照  ·  非实时建议", "muted")
             self.info.set_value("等待核实当前回合与拍卖界面", "muted")
             return
+        # Keep the order on the same line through price checks. Only a
+        # warning takes precedence over it.
         order = public_hint(preview)
         if current and ui.snap.get("stage") == "线索购买" and ui.snap["state"].get("round") == 1:
             order = ui.opening
+        prefix = "核验  " if settings.play else "建议  "
         if warnings:
             self.advice.set_value(warnings, "bad" if paused else "accent")
-        elif order and ui.opening:
-            self.advice.set_value(order, "blue")
-            order = ""
-            if ui.reading_ready and ui.advice:
-                self.info.set_value(ui.advice, "muted")
-                return
-        elif current and ui.reading_ready and ui.advice:
-            self.advice.set_value(("核验  " if settings.play else "建议  ") + ui.advice, "accent")
         elif order:
             self.advice.set_value(order, "blue")
             order = ""
+            if current and ui.reading_ready and ui.advice:
+                self.info.set_value((prefix if preview else "") + ui.advice, "muted")
+                return
+        elif current and ui.reading_ready and ui.advice:
+            self.advice.set_value(prefix + ui.advice, "accent")
         else:
             self.advice.set_value("正在核实最新拍卖信息", "muted")
         info = ""
@@ -252,13 +264,13 @@ class LivePage(Page):
                 info = bid_mode_summary(settings)
             elif stage == "线索拍卖":
                 info = "公共线索竞价  " + public_bid_summary(settings)
-        if order and (self.small or not ui.reading_ready):
+        if order and (preview or self.small or not ui.reading_ready):
             self.info.set_value(order, "blue")
         elif info:
-            self.info.set_value(info, "blue")
+            self.info.set_value(info, "muted" if preview else "blue")
         elif warnings and ui.reading_ready and ui.advice:
             self.info.set_value(ui.advice, "muted")
-        elif ui.decision and (not ui.advice or ui.advice not in ui.decision):
+        elif not preview and ui.decision and (not ui.advice or ui.advice not in ui.decision):
             self.info.set_value("最近操作记录  " + ui.decision, "muted")
         elif self.final:
             low = "暂停" if settings.low_sample_bid == "pause" else settings.low_sample_bid.upper()
@@ -283,20 +295,28 @@ class LivePage(Page):
         self.hidden.set_value(f"AI Beta   隐藏 {count} 件  ·  {value}")
         self.rival.set_value(f"对手最高价 {rival}   ·   误差 ≤ 20% 的概率 {rate}")
         ref = terminal_note(beta.get("terminal"))
-        self.terminal.setVisible(bool(ref))
-        self.terminal.set_value("终拍整箱参考 " + money((beta.get("terminal") or {}).get("estimate"))
-                                + "  ·  不参与出价" if ref else "", tooltip=ref)
+        combined = (r.get("refined") or {}).get("median")
+        notes = []
+        if ref:
+            notes.append("终拍整箱参考 " + money(beta["terminal"]["estimate"]))
+        if combined is not None:
+            notes.append("联合参考 " + money(combined))
+        self.terminal.setVisible(bool(notes))
+        self.terminal.set_value("   ".join(notes) + "  ·  不参与出价" if notes else "", tooltip=ref)
 
-    def _details(self, ui, snap):
+    def _details(self, ui, snap, current):
         # These sections can contain a large board and a user-expanded example.
         # A different price, timer, button or suggestion is not a new board.
         s, r = snap["state"], snap["result"]
         basis = (s.get("room"), s.get("spent"), *(r.get(k) for k in (
             "mode", "mean", "low", "high", "median", "p25", "p37_5", "calibrated_interval",
-            "effective_samples", "candidates", "warnings", "normal_bid", "low_sample_bid", "bid_cap")))
+            "effective_samples", "candidates", "warnings", "normal_bid", "low_sample_bid", "bid_cap", "refined",
+            "distribution")))
         if basis != self._estimate_key:
             self._replace(self.basis, ui.estimate_details, snap)
             self._estimate_key = basis
+        summary = self.basis.itemAt(0).widget()
+        summary.distribution_heading.setText("估价分布" if current else "上次估价分布")
         board = (s.get("items"), s.get("partial"), s.get("known"), s.get("group_facts"),
                  r.get("layout"), r.get("packing"), r.get("deductions"), r.get("engine"))
         if board != self._board_key:

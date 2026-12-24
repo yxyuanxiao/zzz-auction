@@ -895,6 +895,9 @@ class Match:
         # second. A changed offer, bid, quota, item, stat or receipt still counts.
         token = json.dumps([state, self.fingerprint(extra), self.result.get("warnings", [])],
                            sort_keys=True, ensure_ascii=False)
+        # Panel-only context. Keep it out of the payment and deduplication keys.
+        if is_final and self.last_clue_round in (2, 3, 4):
+            extra["last_clue_round"] = self.last_clue_round
         if token != self._last_snapshot_token:
             # A previous quote or stage can return. Keep the archive unique
             # while restoring the latest verified view on the live panel.

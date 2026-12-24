@@ -83,6 +83,7 @@ class Assistant(QWidget, Views):
 
     def reset_view(self):
         self.snap = self.end = self.live_rush = self.public_preview = None
+        self.public_settling = False
         self.reading_ready = True
         self.status = self.advice = self.decision = self.game = self.opening = ""
 
@@ -484,13 +485,14 @@ class Assistant(QWidget, Views):
 
     def _display_state(self):
         return (self.busy, self.game, self.status, self.advice, self.decision, self.live_rush, self.public_preview,
-                self.reading_ready, self.opening, self.failure, id(self.snap), id(self.end))
+                self.reading_ready, self.public_settling, self.opening, self.failure, id(self.snap), id(self.end))
 
     def poll(self):
         events = self.runner.poll()
-        if not events:
+        if not events and not self.public_settling:
             return
         before = self._display_state()
+        recovering = self.public_preview is not None and not self.reading_ready
         reset = False
         logged = False
         for kind, value in events:
@@ -554,9 +556,19 @@ class Assistant(QWidget, Views):
                 if not self.messages or self.messages[-1][1] != value:
                     self.messages.append((datetime.now().strftime("%H:%M:%S"), value))
                     logged = True
-        fast = "线索拍卖" in self.status or ("线索购买" in self.status and
-                                          (not self.snap or self.snap["state"].get("round") == 1))
-        interval = 40 if self.busy and fast else 100
+        # Clear a revoked rush hint at once. Restore it after one more UI
+        # tick so a momentary agreement between two bids doesn't flash it.
+        # Prices, ranking, warnings and click decisions never wait for this.
+        self.public_settling = bool(recovering and not reset and self.public_preview
+                                    and self.reading_ready and self.is_current()
+                                    and self.snap.get("stage") == "线索拍卖")
+        # Consume each batch in order, then paint only its last state. The
+        # reader and the pre-click checks run independently in Runner.
+        interval = 100
+        if self.busy and "线索拍卖" in self.status:
+            interval = 150
+        elif self.busy and "线索购买" in self.status and (not self.snap or self.snap["state"].get("round") == 1):
+            interval = 40
         if self.timer.interval() != interval:
             self.timer.setInterval(interval)
         if self.closing and not self.runner.running:

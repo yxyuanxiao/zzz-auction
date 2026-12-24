@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>拍卖助手 · 线索与估价复盘</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f5f0;color:#192f34;font:14px/1.65 "Microsoft YaHei UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main,header>div{width:min(1280px,94%);margin:auto}header{background:#12373c;color:#eff9f4;padding:26px 0 25px}header small{color:#abdacb;font-size:13px;letter-spacing:.06em}h1{margin:4px 0;font-size:28px}h2{font-size:19px;margin:0}#head{display:flex;justify-content:space-between;align-items:end;gap:20px;flex-wrap:wrap}.figs{display:flex;flex-wrap:wrap;gap:14px 42px}.figs b{font-size:24px;display:block;color:#c6f4c5}.figs span{color:#d1e3df}main{padding-bottom:34px}nav,.bar{display:flex;gap:9px;flex-wrap:wrap;margin:18px 0}
+button,input,select{font:inherit;background:white;color:inherit;padding:7px 14px;border:1px solid #ccd7d2;border-radius:6px}button,select{cursor:pointer}button.active{background:#145a53;border-color:#145a53;color:#fff}button:hover{border-color:#0a7262}.bar input{flex:1;min-width:155px}.bar span{align-self:center;color:#476460;margin-left:auto}
+#intro{background:white;border-left:4px solid #32947c;padding:14px 19px;border-radius:4px}p{margin:4px 0;color:#486160}#scroll{overflow:auto;max-height:60vh;background:white;border:1px solid #dce3dc;border-radius:8px}table{width:100%;border-collapse:separate;border-spacing:0;text-align:right;white-space:nowrap}th,td{padding:10px 13px;border-bottom:1px solid #e8ede6}th{text-align:right;font-weight:600;color:#536964;position:sticky;top:0;background:#e6ede7;z-index:1}th:first-child,td:first-child,.left{text-align:left}tbody tr:hover{background:#f1f8ef}.good{color:#08765e;font-weight:600}.bad{color:#b44529;font-weight:600}.soft{color:#6d7e79}.click{background:transparent;border:0;text-align:left;color:#075e63;padding:0;text-decoration:underline;text-underline-offset:4px}.track{display:inline-block;background:#0a8872;margin-left:9px;height:8px;border-radius:2px}.track.bad{background:#ca7355}.cell{white-space:normal;text-align:left;min-width:125px;max-width:320px}details{margin:16px 1px;color:#536863}summary{cursor:pointer;font-weight:600}details p{max-width:100ch}small{font-size:12px}#empty{padding:25px} [hidden]{display:none!important}@media(max-width:650px){h1{font-size:22px}.figs{gap:9px 18px}.figs b{font-size:20px}th,td{padding:9px;font-size:13px}header{padding:16px 0}button,input,select{padding:6px 9px}}
+</style></head><body>
+<header><div id="head"><div><small>新贵场　/　叶瞬光　/　MATH 3.7</small><h1>线索与终拍复盘</h1></div><div id="figs" class="figs"></div></div></header>
+<main><nav id="tabs"></nav><section id="intro"></section>
+<div class="bar"><input id="search" placeholder="搜索卡名、编号或日期" aria-label="筛选"><select id="filter" aria-label="筛选类型"></select><select id="chosen" aria-label="是否确认获得"><option value="all">全部选择状态</option><option value="no">未确认获得</option><option value="yes">确认获得</option></select><button id="reset">重置</button><span id="count"></span></div>
+<div id="scroll"><table><thead id="cols"></thead><tbody id="rows"></tbody></table><div id="empty" hidden>没有匹配记录，请调整筛选。</div></div>
+<details open><summary>读数说明</summary><p id="note"></p><p>结算总价仅用于反推答案和计算误差。† 表示结合终拍已核实的其他数字缩小了范围，作为条件的卡沿用独立反推结果。复盘时每次只把一张卡实际能显示的信息加到原来的拍前画面。反推依赖结算读数和图鉴正确，无法代表未留存完整棋盘的对局。</p><p>表内“少错”是购买前的绝对误差减去模拟得知答案后的绝对误差，正数表示更准，未扣卡费。同屏比较只保留至少两张有效卡且第一名无并列的场次，比较时再扣除各自卡费。竞价试算使用历史对手报价、赢标货值和落拍分红，已扣本张卡费，未模拟未来购卡、真实对手反应及实际成交。破折号表示无可靠试算。金额单位为竞拍硬币。</p></details>
+</main>
+<script>
+const D=/*DATA*/null;
+const $=id=>document.getElementById(id), fmt=n=>n==null?'—':n.toLocaleString('zh-CN',{maximumFractionDigits:2});
+const signed=n=>n==null?'—':(n>0?'+':'')+fmt(n), tone=n=>n>0?'good':n<0?'bad':'soft';
+const metric=n=>'<span class="'+tone(n)+'">'+signed(n)+'</span>';
+const esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const title=k=>'<button class="click" data-key="'+k+'">'+k+'　'+esc(D.names[k])+'</button>';
+const cards=D.cards, exact=cards.filter(r=>r.kind==='exact'), no=exact.filter(r=>!r.confirmed);
+$('figs').innerHTML=[[D.finals.length,'有效终拍'],[D.inventory.length,'完整结算盘'],[exact.length,'可确定的在售卡'],[no.length,'其中未确认获得']].map(x=>'<span><b>'+x[0]+'</b>'+x[1]+'</span>').join('');
+const sum=D.forecast.all,recent=D.forecast.recent;
+let page=0;
+const labels=['线索价值','逐张复盘','终拍误差','全盘数字答案'];
+const columns=[['线索 · 点击查看记录','局数','未确认获得','预计少错','原版少错','联合少错','原版改善局数','原版 95% 区间'],['结算时间','轮次与阶段','卡片','状态','反推答案','卡费','预计少错','原版少错','联合少错','竞价试算'],['结算时间','真实箱值','原 P50','联合参考','平均少错','状态'],['结算时间','线索','答案或可能范围','判定']];
+const filters=[['至少 5 局','全部线索','至少 10 局'],['确定答案','全部卡片','多解或缺字段','随机模拟'],['全部终拍','最近 5 局','联合参考改善','联合参考偏差增大','沿用原版'],['全部数字答案','唯一答案','有多个答案','未解']];
+const inventory=D.inventory.flatMap(r=>D.numeric.map(k=>({game:r.game,k,answers:r.answers[k]||[],augmented:(r.augmented||[]).includes(k)}))).reverse();
+const pair=D.pair;
+const compare=pair.result?' 在 '+pair.n+' 局的 '+pair.menus+' 次同屏比较中，按原分数排第一的可核对卡与其余可核对卡平均值相比，扣卡费后少错 '+signed(pair.result[0])+'，95% 区间为 '+fmt(pair.result[1])+' 至 '+fmt(pair.result[2])+'。':'';
+const texts=[
+['哪张卡真的帮我们估得更准？','原版和联合分别比较各自得知答案前后的误差。按同一局内的多次试算取平均，再对每局等权。只统计有唯一答案、非重复且能重算的卡。点击卡名可查看该卡记录。'+compare],
+['回到买卡前的画面','共 '+D.menus+' 次选卡，每轮每阶段只取第一次。未确认获得表示档案没有同轮同阶段的确认记录。※ 表示至少一次预测有警告。已知答案但缺少“少错”表示无法在所有种子下重算。'],
+['终拍估价与真实箱值对比','全部 '+sum.n+' 局平均误差从 '+fmt(sum.base.mae)+' 变为 '+fmt(sum.combined.mae)+'（只校正箱价时为 '+fmt(sum.price.mae)+'），最近 '+recent.n+' 局从 '+fmt(recent.base.mae)+' 变为 '+fmt(recent.combined.mae)+'。表中 P50 取种子 '+D.mainseed+'，误差变化按各次试算平均，未通过保护时沿用原值。'],
+['结算盘能告诉我们哪些答案？','每张完整结算盘核对 '+D.numeric.length+' 种数字线索，包含当时没有出现的卡。多个可行身份、并列随机抽取和显示精度均可能产生多个答案。']];
+$('note').textContent='固定种子 '+D.seeds.join('、')+'。每局仅算一个独立样本。95% 区间按整局有放回抽样 10,000 次，跨过 0 表示方向仍不确定。随机模拟每个种子每卡抽 '+D.draws+' 次，不进入线索价值汇总。可与实读交叉核对的 '+(D.checks.known||0)+' 条数字答案中有 '+(D.checks.unique||0)+' 条唯一，全部可核对读数中有 '+(D.checks.conflicts||0)+' 条与候选集合冲突。';
+function render(){
+ const q=$('search').value.trim(),f=$('filter').selectedIndex,ch=$('chosen').value;
+ const match=r=>!q||[r.game,r.k,D.names[r.k]].join(' ').includes(q);
+ let data;
+ if(page===0){
+  data=D.stats.filter(r=>match(r)&&r.n>=[5,1,10][f]).map(r=>[title(r.k),r.n,r.unconfirmed,fmt(r.gain),metric(r.actual[0])+'<span class="track '+tone(r.actual[0])+'" style="width:'+Math.min(110,Math.abs(r.actual[0])/1600)+'px"></span>',metric(r.alternate),r.better+' / '+r.n,fmt(r.actual[1])+' ～ '+fmt(r.actual[2])]);
+ }else if(page===1){
+  data=cards.filter(r=>match(r)&&(![0,2,3].includes(f)||r.kind===['exact','','ambiguous','simulated'][f])&&(ch==='all'||r.confirmed===(ch==='yes'))).reverse().map(r=>[esc(r.game.replace('T',' ')),r.turn+' · '+esc(r.stage),r.k+' '+esc(D.names[r.k])+(r.warn?' ※':'')+(r.augmented?' †':''),(r.confirmed?'已确认':'未确认')+(r.repeat?' · 重复':''),'<div class="cell">'+esc(r.kind==='exact'?fmt(r.answer):r.kind==='simulated'?'随机模拟':'无法唯一确定')+'</div>',fmt(r.cost),fmt(r.gain),metric(r.delta),metric(r.alternate),metric(r.net)]);
+ }else if(page===2){
+  data=D.finals.slice(f===1?-5:0).reverse().filter(r=>match(r)&&(f<2||f===2&&r.change>0||f===3&&r.change<0||f===4&&!r.active)).map(r=>[esc(r.game.replace('T',' ')),fmt(r.actual),fmt(r.old),r.active?fmt(r.new):'—',metric(r.change),r.active?'联合参考':r.warn?'警告 · 沿用':'沿用原版']);
+ }else{
+  data=inventory.filter(r=>match(r)&&(f===0||f===1&&r.answers.length===1||f===2&&r.answers.length>1||f===3&&!r.answers.length)).map(r=>{const a=r.answers;return [esc(r.game.replace('T',' ')),r.k+' '+esc(D.names[r.k])+(r.augmented?' †':''),a.length>6?fmt(a[0])+' ～ '+fmt(a.at(-1)):a.map(fmt).join(' / ')||'—',a.length===1?'唯一':a.length?a.length+' 种可能':'未解']});
+ }
+ $('cols').innerHTML='<tr>'+columns[page].map(x=>'<th>'+x+'</th>').join('')+'</tr>';
+ $('rows').innerHTML=data.map(row=>'<tr>'+row.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('');
+ $('count').textContent=data.length+' 条';$('empty').hidden=!!data.length;$('scroll').scrollTop=0;
+}
+function selectPage(i,q=''){
+ page=i;$('tabs').innerHTML=labels.map((x,j)=>'<button data-page="'+j+'" class="'+(i===j?'active':'')+'">'+x+'</button>').join('');
+ $('intro').innerHTML='<h2>'+texts[i][0]+'</h2><p>'+texts[i][1]+'</p>';
+ $('filter').innerHTML=filters[i].map(x=>'<option>'+x+'</option>').join('');$('chosen').hidden=i!==1;$('chosen').value='all';$('search').value=q;
+ $('search').placeholder=i===2?'搜索日期，如 12-23':'搜索卡名、编号或日期';render();
+}
+$('tabs').onclick=e=>{if(e.target.dataset.page)selectPage(+e.target.dataset.page)};
+$('rows').onclick=e=>{if(e.target.dataset.key)selectPage(1,e.target.dataset.key)};
+$('reset').onclick=()=>selectPage(page);$('search').oninput=render;$('filter').onchange=render;$('chosen').onchange=render;selectPage(0);
+</script></body></html>

@@ -39,7 +39,10 @@ def reprice(previous, result, state):
                 or row.get("cost") != previous["costs"].get(key)
                 or type(row.get("cost")) is not int or row.get("score") != gain - row["cost"]):
             return
-        ranking.append(dict(row, cost=cost, score=gain-cost))
+        updated = dict(row, cost=cost, score=gain-cost)
+        if 'decision_gain' in row:
+            updated['decision_net']=row['decision_gain']-cost
+        ranking.append(updated)
     if not ranking or len(ranking) != len(costs) or {r["id"] for r in ranking} != set(state["options"]):
         return
     ranking.sort(key=lambda r: order_key(r["score"], r["cost"], r["id"]))

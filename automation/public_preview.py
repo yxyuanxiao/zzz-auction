@@ -73,7 +73,7 @@ class PublicPreview:
             if clue in by_id:
                 row = by_id[clue]
                 self.gains[key] = {k: row[k] for k in
-                                   ("gain", "text", "skill", "basis", "reason", "redundant") if k in row}
+                                   ("gain", "text", "skill", "basis", "reason", "redundant", "decision_gain") if k in row}
             card = dict(self.gains.get(key, {}), slot=slot, id=clue)
             cards.append(card)
             self.previous[key] = None
@@ -94,6 +94,8 @@ class PublicPreview:
                 card["over"] = bool(cap and price > cap)
                 if not initial and checked and (ready or previous.get(key) == price):
                     card["cost"] = price
+                    if "decision_gain" in card:
+                        card["decision_net"] = card["decision_gain"]-price
                 else:
                     card["estimate"] = True
 

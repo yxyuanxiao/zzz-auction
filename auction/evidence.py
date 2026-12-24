@@ -181,6 +181,8 @@ class Evidence:
             self.targets = self.cell_domains['全箱'].copy()
         if self.refine:
             price_support.reserve(self)
+            from .joint import propagate
+            propagate(self)
         self.price_plans = list(price_support.plans(self)) if self.refine else []
         self.grid.finish(self)
         self.deductions.extend(describe(self))

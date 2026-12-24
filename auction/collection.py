@@ -20,12 +20,12 @@ STATE = ('room','agent','round','items','known','complete_cats','complete_grades
          'extremes','z_preview','item_memory','likely_complete_cats','skill_categories')
 RESULT = ('mean','median','low','p25','p37_5','high','bid_cap','effective_samples','mode','warnings','ranking',
           'deductions','engine','packing','layout','candidates','normal_bid','low_sample_caps','low_sample_bid','beta',
-          'calibrated_interval')
+          'calibrated_interval','refined','upper_tail','distribution')
 DETAILS = ('stage','offers','confirmed_clues','stats','final','action','selected_clue',
            'selected_cost','slot','purchase_retry','submitted_bid','bid_left_before','confirmed_bid','won','net','expense',
            'expected_bid','rejected_bid',
            'shop_seconds','next_preview','spend_read','balance_read','can_continue','confirm_bid',
-           'rush','rush_closed')
+           'rush','rush_closed','last_clue_round')
 
 
 def subset(obj, keys):
@@ -167,7 +167,7 @@ def snapshot(row):
                 state=subset(row['state'],STATE),result=subset(row['result'],RESULT),
                 offers=row.get('offers',[]),confirmed_clues=row.get('confirmed_clues',[]),
                 final=row.get('final',{}),**subset(row,('stats','confirmed_bid','shop_seconds',
-                                                        'rush','rush_closed')))
+                                                        'rush','rush_closed','last_clue_round')))
 
 
 def _gain(before, hit):

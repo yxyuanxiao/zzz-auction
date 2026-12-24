@@ -378,6 +378,9 @@ def sample(e, room, rng, size=4096, *, guide=False, parts=None, legacy_witness=F
     weights /= weights.sum()
     weights = packing.condition(e,board,cells,weights)
     effective = 1/np.sum(weights**2)
+    if getattr(e, 'review_enabled', False):
+        from .refinement import forecast
+        e.refined = forecast(e,room,board,y,weights)
     select = draw(rng,weights,size)
     if parts is not None:
         parts["hidden_value"] = hidden[select]

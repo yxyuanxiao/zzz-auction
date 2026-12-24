@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>高价箱低估复盘</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f5f0;color:#183a3a;font:14px/1.65 "Microsoft YaHei UI",system-ui,sans-serif;font-variant-numeric:tabular-nums}header{background:#13393b;color:#f6fbf9;padding:25px 0}header div,main{margin:auto;width:min(1210px,94vw)}small{font-size:13px;color:#c4e3d7}h1{font-size:27px;margin:4px 0}h2{margin:20px 0 5px;font-size:18px}p{margin:4px 0 12px;color:#46605f}header p{margin:0;color:#d4e5df}.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:18px 0}.metrics span,.scroll,.panel{background:white;border:1px solid #d9e3dc;border-radius:8px}.metrics span{padding:12px 16px}.metrics b{display:block;font-size:23px;font-weight:600}.metrics em{font-size:12px;color:#536c65;font-style:normal}.scroll{overflow:auto}table{min-width:100%;border-spacing:0;text-align:right;white-space:nowrap}th,td{border-bottom:1px solid #e3ebe7;padding:8px 12px}th{text-align:right;background:#e3ede7;color:#415e5b;font-weight:600;position:sticky;top:0}th:first-child,td:first-child{text-align:left}tbody tr:hover{background:#f3f9f4}.selected{background:#e5f6eb;font-weight:600}.good{color:#00715a}.bad{color:#ab4627}.bar{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:10px 0}.bar button,.bar input{cursor:pointer;border:1px solid #cedbd3;border-radius:6px;background:white;color:inherit;font:inherit;padding:5px 11px}.bar input{cursor:text;flex:auto;min-width:130px}.bar button.on{background:#166053;color:white}.bar label{color:#546f69}.panel{padding:14px 18px;border-left:4px solid #207466}.panel p{margin:3px 0}.holder{max-height:60vh}.stamp{font-size:12px;color:#536863}details{margin:18px 0 40px}summary{cursor:pointer;font-weight:600}summary:hover{color:#168765}#group{margin-bottom:10px}#group button{padding:5px 15px}#group b{margin-left:auto;font-weight:500;color:#527065}@media(max-width:780px){.metrics{grid-template-columns:repeat(2,1fr);gap:8px}.metrics b{font-size:20px}.metrics span{padding:9px}h1{font-size:22px}td,th{padding:7px 10px}header{padding:16px 0}}
+</style></head>
+<body><header><div><small>新贵场　/　叶瞬光　/　首次终拍画面</small><h1>哪些高价箱容易被低估？</h1><p>最后读到第 2 轮线索，且至少 20% 的模拟箱值达到 500 万时，额外查看 P75。仅供对照，不参与出价。</p></div></header>
+<main><div class="bar" id="group"></div><div class="metrics" id="metrics"></div>
+<section class="panel"><b>为什么分开看隐藏部分和已见部分</b><div id="parts"></div><p>用已核验的结算盘拆分货值，只保留隐藏价值范围不超过箱价 2% 且有模拟拆分的记录。拆分用均值，整箱主估价用中位数。按真实箱值分组仅用于事后诊断。</p></section>
+<h2>在同一批局里比较六种取值方法</h2><p>单位为万币。点选顶部的分组即可切换对照范围。模拟有警告、锁价或区间退化时，P75 方案沿用主估价。</p>
+<div class="scroll"><table><thead><tr><th>取值方法</th><th>平均绝对误差 ↓</th><th>比原版少错</th><th>误差不超过 20%</th></tr></thead><tbody id="compare"></tbody></table></div>
+<p id="method"></p>
+<h2>逐局复盘</h2><p id="scope"></p><div class="bar" id="searchbar"></div>
+<div class="scroll holder"><table><thead><tr><th>结算时间</th><th>末次线索</th><th>真实箱值</th><th>原 P50</th><th>模拟 ≥500 万</th><th>提示 P75</th><th>触发次数</th><th>平均少错</th><th>判定</th><th>当时对手价越过 P90</th></tr></thead><tbody id="entries"></tbody></table></div>
+<details open><summary>回放方法与局限</summary><p id="explain"></p>
+<p>仅用首个已核验终拍快照的棋盘、线索与此前见过的轮次。最后读到第 2 轮可能有漏读，无法据此判断谁抢拍。P75 是模拟值从小到大排列后位于 75% 处的箱价，模拟占比不等于真实命中概率。普通箱的误差也可能增加。</p>
+<p>报价栏仅在某一时点已核实对手领先、报价达到 500 万且超过当时的 P90 时显示，报价和倒计时只作事后解释，不用于估价。缺少结算盘的局仍可检验整箱估价。结算值只作标签。</p>
+<p>前后段按首次观测时间切分。研究时看过这批历史结果并比较了不同阈值，属于探索性回放。换种子检验的是模拟稳定性，不能替代未见过的新局。误差减少量的区间按整局有放回抽样 10,000 次，未校正挑选规则带来的偏差。</p></details></main>
+<script>
+const D=/*DATA*/null;
+const $=id=>document.getElementById(id),fmt=n=>n==null?'—':(n/1e4).toFixed(2),pct=n=>n==null?'—':(n*100).toFixed(1)+'%',signed=n=>(n>0?'+':'')+fmt(n),tone=n=>n>0?'good':n<0?'bad':'';
+const methods=['原版 P50','3.7 联合参考','均值','所有可用局都看 P75','末次线索为第 2 轮就看 P75','第 2 轮且模拟高价占比 ≥20% 才看 P75'];
+const groups=Object.keys(D.groups),filters=['全部记录','触发提示','高价漏报','普通箱误报','对手价分歧','估价有警告'];
+let selected=0,filter=0;
+const trigger=r=>r.base!==r.shown,high=r=>r.actual>=5000000;
+function selectedRows(){
+ return D.rows.filter((r,i)=>({'全部':true,'前段':i<D.split,'后段':i>=D.split,'最近 6 局':i>=D.rows.length-6,'高价箱':high(r),'普通箱':!high(r)})[groups[selected]]);
+}
+function table(){
+ const q=$('search').value.trim();
+ const rs=selectedRows().filter(r=>r.time.includes(q)&&[true,trigger(r),high(r)&&!trigger(r),!high(r)&&trigger(r),!!r.late,r.warn][filter]).reverse();
+ $('count').textContent=rs.length+' 局';
+ $('entries').innerHTML=rs.map(r=>'<tr><td>'+r.time.slice(5)+'</td><td>'+(r.turn||'—')+'</td><td>'+fmt(r.actual)+'</td><td>'+fmt(r.base)+'</td><td>'+pct(r.p)+'</td><td>'+(trigger(r)?fmt(r.shown):'—')+'</td><td>'+r.times+' / '+D.seeds.length+'</td><td class="'+tone(r.cost)+'">'+signed(r.cost)+'</td><td>'+(trigger(r)?high(r)?'提示命中':'普通箱误报':high(r)?'高价漏报':r.warn?'估价警告':'沿用原值')+'</td><td>'+(r.late?fmt(r.late[0])+' 万'+(r.late[1]!=null?' · 余 '+r.late[1]+' 秒':''):'—')+'</td></tr>').join('')||'<tr><td colspan="10">这个分组里没有匹配的记录</td></tr>';
+}
+function render(){
+ const s=D.groups[groups[selected]];
+ $('group').innerHTML=groups.map((k,i)=>'<button data-i="'+i+'" class="'+(i===selected?'on':'')+'">'+k+' · '+D.groups[k].n+'</button>').join('')+'<b>单位 · 万竞拍硬币</b>';
+ $('metrics').innerHTML=[['原版平均误差',fmt(s.mae[0]),'以首次终拍 P50 为准'],['按提示取值后',fmt(s.mae[5]),'未触发沿用 P50'],['平均少错',signed(s.gain),'95% 区间 '+fmt(s.interval[0])+' 至 '+fmt(s.interval[1])],['识别出的高价箱',s.caught+' / '+s.high,'共提示 '+s.triggers+' 局，误报 '+(s.triggers-s.caught)+' 局']].map(r=>'<span>'+r[0]+'<b>'+r[1]+'</b><em>'+r[2]+'</em></span>').join('');
+ $('compare').innerHTML=methods.map((k,i)=>'<tr class="'+(i===5?'selected':'')+'"><td>'+k+'</td><td>'+fmt(s.mae[i])+'</td><td class="'+tone(s.mae[0]-s.mae[i])+'">'+(i?signed(s.mae[0]-s.mae[i]):'—')+'</td><td>'+pct(s.hits[i])+'</td></tr>').join('');
+ $('method').textContent='按种子分别计算，提示方案较 P50 的平均误差减少量为 '+s.seedgain.map(signed).join('、')+' 万。';
+ $('searchbar').innerHTML=filters.map((k,i)=>'<button data-i="'+i+'" class="'+(i===filter?'on':'')+'">'+k+'</button>').join('')+'<input id="search" placeholder="搜索日期或时间，如 00:10" aria-label="按日期或时间检索"><label id="count"></label>';
+ $('search').oninput=table; table();
+}
+$('parts').innerHTML=D.breakdown.map(([k,n,h,v])=>'<p>全档案中可拆分的 '+n+' 个'+k+'，隐藏部分平均'+(h>=0?'低估':'高估')+' <b>'+fmt(Math.abs(h))+'</b> 万，已见部分平均'+(v>=0?'低估':'高估')+' <b>'+fmt(Math.abs(v))+'</b> 万。</p>').join('');
+$('scope').textContent='各项金额以万币显示，逐局提示用默认种子 '+D.seeds[0]+'。“触发次数”和“平均少错”按全部 '+D.seeds.length+' 个种子统计。';
+$('explain').textContent='固定种子 '+D.seeds.join('、')+'。共有 '+D.rows.length+' 局。每局先对不同种子的误差取平均，再对各局等权计算。识别数和误报数以首个种子为准。高价箱指真实箱价至少 500 万。';
+$('group').onclick=e=>{if(e.target.dataset.i!=null){selected=+e.target.dataset.i;filter=0;render()}};
+$('searchbar').onclick=e=>{if(e.target.dataset.i!=null){filter=+e.target.dataset.i;render()}};render();
+</script></body></html>

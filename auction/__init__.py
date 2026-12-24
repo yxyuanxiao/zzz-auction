@@ -11,6 +11,25 @@ from .bidding import DEFAULT_NORMAL_BID, SAMPLE_WARNING, ceiling
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 
 
+def _distribution(y):
+    """Bin the final resampled box values. Keep the tails and their mass."""
+    import numpy as np
+    # Integer edges give half-open bins [start, stop), even for fitted prices
+    # with fractional coins. Avoid storing the draws in every snapshot.
+    coins = np.floor(y).astype(np.int64)
+    lo, hi = int(coins.min()), int(coins.max())
+    if lo == hi:
+        return dict(start=lo, step=0, counts=[len(coins)])
+    # Round up to a readable width. Alignment to coin multiples may add
+    # one partial bin to the target of 30.
+    minimum = (hi - lo + 29) // 30
+    scale = 10 ** max(0, len(str(minimum)) - 2)
+    step = next(n * scale for n in (1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100)
+                if n * scale >= minimum)
+    start = lo // step * step
+    return dict(start=start, step=step, counts=np.bincount((coins - start) // step).tolist())
+
+
 def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
     import numpy as np
     from .evidence import Evidence, number
@@ -32,6 +51,7 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
         beta = Beta.load(room, state["agent"])
     parts = {} if beta is not None else None
     scoring = {} if state.get('options') else None
+    e.review_enabled = room==50000 and state['round']>=2
     prepare(e)
     describe_categories(e)
     e.deductions.extend(describe(e,whole=True))
@@ -76,13 +96,28 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
         if not stats['feasible']:
             warnings.append('采样未找到可验证的整盘组合，请复核位置及线索')
             cap = 0
-    result = dict(engine='math-v3.6',deductions=e.deductions,packing=e.packing,layout=e.layout,
+    if scoring is not None:
+        scoring['warning']=bool(warnings)
+    result = dict(engine='math-v3.7',deductions=e.deductions,packing=e.packing,layout=e.layout,
                   mean=round(float(y.mean())),median=median,low=low,p25=safe,p37_5=middle,high=high,
                   normal_bid=DEFAULT_NORMAL_BID,
                   bid_cap=cap,mode=mode,ai=None,warnings=warnings,
                   effective_samples=None if eff is None else round(eff),
                   candidates=sorted((e.targets or e.domains.get('全箱',{})).values()),
                   ranking=rank(state,e,board,y,room,scoring=scoring))
+    if (room == 50000 and state['agent'] == '叶瞬光' and state['round'] == 5
+            and not exact and not warnings):
+        from .tail_signal import CUT
+        result['upper_tail'] = dict(share=float(np.mean(y >= CUT)), p75=round(float(np.quantile(y, .75))))
+    if getattr(e, 'refined', None):
+        detail = e.refined
+        if warnings:
+            detail = {k:v for k,v in detail.items() if k in ('ordered','ess','shapes')}
+        result['refined'] = detail
+        if 'ordered' in detail:
+            grid = detail['ordered']
+            e.deductions.append(f"按连续铺放和虚线起点假设，至少 {grid['min_items']} 件（仅供核对）"
+                                if grid['marks'] else f"按连续铺放推算至少 {grid['min_items']} 件（仅供核对）")
     if low_sample_final and warnings == [SAMPLE_WARNING]:
         # The quote policy belongs to the live match. A standalone prediction
         # still pauses by default, and a collapsed sample never offers a quote.
@@ -100,6 +135,8 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
         interval = reference(state, low, high, e.floor, e.ceiling)
         if interval is not None:
             result['calibrated_interval'] = interval
+    if not exact:
+        result['distribution'] = _distribution(y)
     return result
 
 

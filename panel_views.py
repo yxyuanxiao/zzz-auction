@@ -9,7 +9,9 @@ from auction.bidding import DEFAULT_NORMAL_BID, NORMAL_BID_FIELDS, NORMAL_BIDS, 
 from auction.metadata import CLUES
 from auction.receipts import verified_bid
 from auction.rush import VERDICTS
+from auction.tail_signal import note as tail_note
 from panel_board import Board
+from panel_distribution import add_distribution
 from panel_history import calibrated_interval, calibration_note, summarize
 from panel_widgets import Chart, Page, box, button, label, line, row
 
@@ -241,6 +243,13 @@ class Views:
         stack.addWidget(selector)
         self.snapshot(page, snap, historic=True, rush=snap.get("rush"))
         if end:
+            from auction.review_labels import review_lines
+            answers = review_lines(end, snap["state"].get("options"), game["last"]["state"].get("known"))
+            if answers:
+                card = page.card(self.title("结算反推 · 当时可选线索"))
+                card.addWidget(self.tip("用结算盘、箱值和其他已知数字核对，包含未购买的卡。多解和随机抽取保留不确定性。"))
+                for key, value in answers:
+                    card.addWidget(self.text(f"#{key}  {clue_name(key).rstrip('。')}    {value}"))
             self.final_board(page, end)
         return page
 
@@ -472,6 +481,8 @@ class Views:
         for warning in warning_lines(r):
             page.stack.addWidget(label(warning, self.c["accent" if quantile else "bad"], 13,
                                        True, wrap=True, fill=self.c["tint" if quantile else "warn"]))
+        if hint := tail_note(snap):
+            page.stack.addWidget(self.tip(hint))
         self.beta_card(page, r.get("beta"), historic)
         if isinstance(rush, dict):
             self.rush_card(page, rush, historic)
@@ -506,9 +517,19 @@ class Views:
         paused = r.get("warnings") and not quantile
         mode = r.get("mode") or "数学估价"
         stack = page.card(self.title("估价依据"), self.badge(mode, "blue", "sky"))
+        page.distribution_heading = add_distribution(self, stack, r)
         self.interval_lines(stack, r)
         stack.addLayout(row(self.tip("平均估价"), None, self.text(money(r.get("mean")))))
-        stack.addLayout(row(self.tip("入场费  /  局内累计投入"), None,
+        ref = r.get("refined") or {}
+        if ref.get("median") is not None:
+            stack.addLayout(row(self.tip("联合估价参考 · P50"), None, self.text(money(ref["median"]), "blue", bold=True)))
+            stack.addWidget(self.tip("结合箱价分布及可用的棋盘和多线索约束，仅供比较，不调整付款上限。"))
+        if "shapes" in ref:
+            support = f"有效形状组合约 {ref['shapes']:g} 组（相同尺寸组合合并计算）"
+            if ref.get("joint_support") is not None:
+                support += f"。同时通过分组检查的模拟权重 {ref['joint_support']:.1%}"
+            stack.addWidget(self.tip(support))
+        stack.addLayout(row(self.text("入场费  /  局内累计投入", "muted", 12, wrap=False), None,
                             self.text(f"{money(s.get('room'))}  /  {money(s.get('spent'))}")))
         if eff is not None:
             stack.addLayout(row(self.tip("加权有效样本"), None,
@@ -593,6 +614,8 @@ class Views:
             stack.addLayout(row(tag, (self.text(name, bold=True), 1),
                                 self.text("重复" if repeat else money(score, True), tone, 14, True, False)))
             extra = card.get("reason") if repeat else f"预计减少 {money(card.get('gain'))}    成本 {money(card.get('cost'))}"
+            if not repeat and type(card.get("decision_net")) is int:
+                extra += "    竞价试算 " + money(card["decision_net"], True) + "（已扣卡费，仅供参考）"
             if not repeat and card.get("basis"):
                 extra += "    " + card["basis"]
             stack.addWidget(self.tip(extra or "已知信息可以推出，跳过。"))

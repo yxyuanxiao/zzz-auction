@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from assistant_ui import Assistant
 from panel_board import Board
+from panel_distribution import ValueDistribution
 from panel_settings import Settings, save_settings
 from tests.test_assistant_ui import FakeRunner, snap
 
@@ -47,6 +48,7 @@ class LiveStabilityTests(TestCase):
         self.w.show()
         self.w.resize(414, 700)
         self.w.start()
+        self.w.timer.stop()  # send() advances exactly one UI tick.
         self.send(("game","1"), ("row",market()), ("status",STATUS), ("rush",HINT), ("advice","测试购卡建议"))
 
     def send(self, *events):
@@ -57,6 +59,25 @@ class LiveStabilityTests(TestCase):
 
     def text(self):
         return " ".join(w.text() for w in self.w.page.findChildren(QLabel))
+
+    def test_distribution_refreshes_on_new_counts_and_labels_unverified_frames(self):
+        f = market()
+        f["stage"] = "线索购买"
+        f["result"]["distribution"] = dict(start=1500000, step=500000, counts=[2, 6, 2])
+        self.send(("row", f), ("status", "记录中 · 第 3 轮 · 线索购买"), ("ready", True))
+        chart = self.w.page.findChild(ValueDistribution)
+        self.assertEqual(chart.counts, [2, 6, 2])
+        self.assertNotIn("上次估价分布", self.text())
+        self.send(("ready", False))
+        self.assertIn("上次估价分布", self.text())
+        self.assertIs(self.w.page.findChild(ValueDistribution), chart)
+        fresh = deepcopy(f)
+        fresh["result"]["distribution"]["counts"] = [1, 7, 2]
+        self.send(("row", fresh), ("ready", True))
+        self.assertEqual(self.w.page.findChild(ValueDistribution).counts, [1, 7, 2])
+        self.assertNotIn("上次估价分布", self.text())
+        self.send(("game", "2"))
+        self.assertIsNone(self.w.page.findChild(ValueDistribution))
 
     def test_volatile_events_leave_geometry_scroll_and_expanded_sections_intact(self):
         page, stop = self.w.page, self.w.run_button
@@ -150,11 +171,14 @@ class LiveStabilityTests(TestCase):
         card = page.clues
         rect = card.geometry()
         self.send(("ready", False), ("public_preview", preview))
-        self.assertEqual(self.w.timer.interval(), 40)
+        self.assertEqual(self.w.timer.interval(), 150)
         self.assertIn("2 号  ›  1 号", page.advice.text())
         self.assertIn("≈+7,800", self.text())
         self.assertNotIn("5,200", self.text())
-        self.assertEqual([row[0].property("tone") for row in card.rows], ["good", "blue", "muted"])
+        self.assertEqual([row[0].text() for row in card.rows], ["1 号", "2 号", "3 号"])
+        self.assertEqual([row[0].property("tone") for row in card.rows], ["muted"] * 3)
+        self.assertEqual([row[2]._tone for row in card.rows], ["blue", "good", "muted"])
+        self.assertEqual([pick.text() for pick in card.picks], ["", "首选", ""])
         self.assertNotIn("测试购卡建议", self.text())
         self.assertNotIn("+56,789", self.text())
         self.assertIn("上次数学上限", self.text())
@@ -162,6 +186,7 @@ class LiveStabilityTests(TestCase):
         self.send(("public_preview", updated))
         self.assertEqual(card.rows[0][0].text(), "1 号")
         self.assertEqual(card.rows[1][2].text(), "+5,600")
+        self.assertEqual([pick.text() for pick in card.picks], ["首选", "", ""])
         self.assertIn("1 号  ›  2 号", page.advice.text())
         self.assertIs(self.w.page.clues, card)
         self.assertEqual(rect, card.geometry())
@@ -181,6 +206,57 @@ class LiveStabilityTests(TestCase):
         self.send(("public_preview", preview), ("status","出价过低，请核对"))
         self.assertEqual(self.w.timer.interval(), 100)
         self.assertNotIn("参考顺序", self.text())
+
+    def test_public_bursts_paint_only_the_latest_prices_and_keep_rows_fixed(self):
+        page, clues = self.w.page, self.w.page.clues
+        a = dict(slot=1, id=8205, gain=13000, score=10400, cost=2600)
+        b = dict(slot=2, id=14001, gain=10000, score=7800, cost=2200)
+        first = dict(match_id="one", turn=3, cards=[a, b], order=[1, 2], initial=False)
+        self.send(("public_preview", first))
+        widgets = [w for row in clues.rows for w in row] + clues.picks
+        positions = [w.geometry() for w in widgets]
+        tiles = [(w.text(), w._tone) for w in (*page.estimate[:2], *page.cap[:2])]
+        last = dict(first, cards=[b, dict(a, cost=10400, score=2600)], order=[2, 1])
+        with patch.object(clues, "refresh", wraps=clues.refresh) as paint:
+            self.send(("ready", False), ("public_preview", dict(first, cards=[b], order=[2])),
+                      ("public_preview", first), ("public_preview", last))
+            paint.assert_called_once()
+        self.assertEqual([w.geometry() for w in widgets], positions)
+        self.assertEqual([row[2].text() for row in clues.rows], ["+2,600", "+7,800", "—"])
+        self.assertEqual([pick.text() for pick in clues.picks], ["", "首选", ""])
+        self.assertEqual([(w.text(), w._tone) for w in (*page.estimate[:2], *page.cap[:2])], tiles)
+        order = page.advice.text()
+        self.send(("ready", True), ("public_preview", last), ("rush", HINT), ("advice", "竞价核验"))
+        self.assertEqual(page.advice.text(), order)
+        self.assertNotIn("+56,789", self.text())
+        self.send(("ready", False), ("public_preview", dict(first, cards=[b], order=[2])))
+        self.assertNotIn("+56,789", self.text())
+        self.assertNotIn("10,400", clues.rows[0][3].toolTip())
+        self.assertEqual(clues.rows[1][2].text(), "+7,800")
+        self.assertEqual([w.geometry() for w in widgets], positions)
+        self.send(("ready", True), ("public_preview", last), ("rush", HINT))
+        self.assertNotIn("+56,789", self.text())
+        self.send()
+        self.assertIn("+56,789", self.text())
+
+    def test_no_positive_public_choice_does_not_flip_header_or_hide_warnings(self):
+        for compact in (False, True):
+            if compact:
+                self.w.toggle_compact()
+            option = dict(slot=3, id=8001, gain=1000, score=-400, cost=1400)
+            p = dict(match_id="one", turn=3, cards=[option], order=[], initial=False)
+            self.send(("row", market()), ("public_preview", p), ("advice", "无正分线索"))
+            page = self.w.page
+            self.assertEqual(page.advice.text(), "当前暂无推荐的公共线索")
+            self.assertIn("无正分线索", page.info.text())
+            self.send(("ready", False), ("public_preview", p))
+            self.assertEqual(page.advice.text(), "当前暂无推荐的公共线索")
+            self.assertNotIn("无正分线索", page.info.text())
+            warned = market()
+            warned["result"]["warnings"] = ["请核对线索"]
+            self.send(("row", warned), ("public_preview", p))
+            self.assertIn("请核对线索", page.advice.text())
+            self.assertEqual(page.info.text(), "当前暂无推荐的公共线索")
 
     def test_moving_public_auction_can_open_before_first_stable_quote(self):
         self.send(("row", dict(market(), stage="公共线索")), ("status","记录中 · 第 3 轮 · 公共线索"))

@@ -79,9 +79,12 @@ def category_gain(key, room, board, y, evidence, plan=None):
         if not required <= (evidence.data[cat].keys() | evidence.data[ALL].keys()):
             signals[cat] = (MASK[cat][board]*values[board]).sum(1)
     cache = {(): 0}
+    money = {(): 0}
+    benefits = []
     def benefit(group):
         if group not in cache:
             cache[group] = gain(sum(signals[c] for c in group), y)
+            money[group] = getattr(y,'last_ev',0)
         return cache[group]
 
     gains = []
@@ -94,7 +97,18 @@ def category_gain(key, room, board, y, evidence, plan=None):
             # answer cannot improve on the original because of binning noise.
             current = sum(p * min(current, benefit(tuple(c for c in new if c not in covered)))
                           for covered, p in plan.scenarios.items())
+        if plan and key != 5004 and money[new]:
+            expected = 0.
+            for covered, p in plan.scenarios.items():
+                other = tuple(c for c in new if c not in covered)
+                benefit(other)
+                expected += p*min(money[new],money[other])
+            benefits.append(expected)
+        else:
+            benefits.append(money[new])
         gains.append(current)
+    if isinstance(y,Draws):
+        y.last_ev=round(sum(benefits)/len(benefits))
     return round(sum(gains)/len(gains))
 
 
@@ -119,7 +133,9 @@ def _random_gain(e, board, draws, val, count, fields, plan=None):
     if plan and '单价' not in fields:
         retained -= plan.item_overlap(board, present & (signal != 0), draws.mass, n)
     if count == 1:
-        return round(retained * draws.gain(signal, (present & (signal != 0)) / scale))
+        value = draws.gain(signal, (present & (signal != 0)) / scale)
+        draws.last_ev = round(retained*draws.last_ev)
+        return round(retained*value)
     rng = np.random.default_rng(734)
     permutation = np.argsort(rng.random(board.shape) + ~present, axis=1)
     shuffled = np.take_along_axis(signal, permutation, axis=1)
@@ -128,7 +144,9 @@ def _random_gain(e, board, draws, val, count, fields, plan=None):
     for k in range(2, min(count,board.shape[1])+1):
         col = (slots + k-1) % scale
         answer += np.take_along_axis(shuffled,col,axis=1) * (n >= k)[:,None]
-    return round(retained * draws.gain(answer, ((slots < n[:,None]) & (answer != 0)) / scale))
+    value = draws.gain(answer, ((slots < n[:,None]) & (answer != 0)) / scale)
+    draws.last_ev = round(retained*draws.last_ev)
+    return round(retained*value)
 
 
 def reveal_gain(key, room, board, draws, e, plan=None):
@@ -138,6 +156,7 @@ def reveal_gain(key, room, board, draws, e, plan=None):
         val = proxies(room, ('轮廓', field))
         value = draws.gain((MASK[group][board] * val[board]).sum(1))
         if plan and group in CATS:
+            draws.last_ev=round(draws.last_ev*(1-plan.overlap[group]))
             return round(value * (1 - plan.overlap[group]))
         return value
     if key in (1001,1002):
@@ -174,6 +193,9 @@ def rank(state,e,board,y,room,*,scoring=None):
     if varied:
         scoring = scoring or {}
         draws = Draws(y, scoring.get('source'))
+        if state.get('costs') and not scoring.get('warning'):
+            from .card_decision import attach
+            attach(draws,room,state.get('round',1))
         board = board[draws.indices]
         totals = {s:arr[draws.indices] for s,arr in scoring.get('subtotals',{}).items()}
     for key in dict.fromkeys(map(int,state.get('options',[]))):
@@ -187,6 +209,7 @@ def rank(state,e,board,y,room,*,scoring=None):
         reason = evidence.reason(key)
         benefit, note = 0, ''
         if not reason and varied:
+            draws.last_ev=0
             if key in GROUPS or key in (8001,8002,8201):
                 answer,note = numeric(key,e,evidence,board,draws,totals)
                 benefit = draws.gain(answer)
@@ -200,6 +223,9 @@ def rank(state,e,board,y,room,*,scoring=None):
                    5004:'随机 1 种品类的完整信息'}.get(key,card['preview'])
         row = dict(id=key,text=preview,gain=benefit,cost=cost,
                    score=benefit-cost, redundant=bool(reason),reason=reason)
+        if (varied and not reason and draws.decision is not None and
+                all(str(int(v)) in state['costs'] for v in state['options'])):
+            row.update(decision_gain=draws.last_ev,decision_net=draws.last_ev-cost)
         if plan and varied and not reason:
             tag, detail = plan.explain(key, evidence)
             if tag:
@@ -217,4 +243,8 @@ def rank(state,e,board,y,room,*,scoring=None):
         row['gain'] = max(other['gain'] for other, kind, n, attrs in reveals
                           if kind == family and n <= count and attrs <= fields)
         row['score'] = row['gain'] - row['cost']
+        if 'decision_gain' in row:
+            row['decision_gain'] = max(other['decision_gain'] for other,kind,n,attrs in reveals
+                                       if kind==family and n<=count and attrs<=fields)
+            row['decision_net'] = row['decision_gain']-row['cost']
     return sorted(rows,key=lambda r:order_key(r['score'],r['cost'],r['id']))
