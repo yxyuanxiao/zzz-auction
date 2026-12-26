@@ -10,7 +10,7 @@ from auction.collection import Collector
 from auction.terminal_beta import check, fit, valid
 from automation.session import Match
 from automation.test_session import final, purchase, stable
-from beta_train import build
+from tools.beta_train import build
 
 
 STATE = dict(agent="叶瞬光", room=50000, round=5)

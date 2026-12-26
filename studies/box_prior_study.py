@@ -1,6 +1,6 @@
 """Paired, offline study of the new-rich box price distribution.
 
-Run .venv/Scripts/python.exe -X utf8 box_prior_study.py --all-seeds
+Run .venv/Scripts/python.exe -X utf8 -m studies.box_prior_study --all-seeds
 from the project root. No model or match writes. Only public grade counts
 and box values are used to build the curve. No opponent actions are read.
 """

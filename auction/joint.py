@@ -27,16 +27,13 @@ def compatible(e,board):
     if len(groups)<2:
         return None
     ok=np.ones(len(board),bool)
-    prices=[]
-    lo,hi=price_limits()
-    low,high=lo[board],hi[board]
-    for i,p in enumerate(e.pools):
-        if np.ptp(V[p])==0:
-            low[:,i]=high[:,i]=V[board[:,i]]
+    targets=[]
     for s in groups:
-        mask=MASK[s][board]
-        counts=mask.sum(1)
-        cells=(mask*A[board]).sum(1)
+        needs_area = s in e.areas_by_count or s in e.cell_domains
+        needs_count = s in e.areas_by_count or s in e.counts or s in e.domains
+        mask = MASK[s]
+        counts = mask[board].sum(1) if needs_count else None
+        cells = (mask*A)[board].sum(1) if needs_area else None
         if s in e.areas_by_count:
             table=np.zeros((121,121),bool)
             for n,bits in e.areas_by_count[s].items():
@@ -60,10 +57,29 @@ def compatible(e,board):
                 ok &= target==actual
             target=actual
         if target is not None:
-            a=(mask*low).sum(1)
-            b=(mask*high).sum(1)
-            ok &= (a<=target)&(target<=b)
-            prices.append((mask,target,a,b))
+            targets.append((mask,target))
+        if not ok.any():
+            return ok
+    if not targets:
+        return ok
+    # Count and area constraints often rule out most rows. Only surviving
+    # boards need per-slot price bounds and an intersection for each pair.
+    rows = slice(None) if ok.all() else np.flatnonzero(ok)
+    remaining = board[rows]
+    valid = np.ones(len(remaining), bool)
+    lo,hi=price_limits()
+    low,high=lo[remaining],hi[remaining]
+    for i,p in enumerate(e.pools):
+        if np.ptp(V[p])==0:
+            low[:,i]=high[:,i]=V[remaining[:,i]]
+    prices=[]
+    for membership,values in targets:
+        mask = membership[remaining]
+        target = values[rows]
+        a=(mask*low).sum(1)
+        b=(mask*high).sum(1)
+        valid &= (a<=target)&(target<=b)
+        prices.append((mask,target,a,b))
     for (x,v,a,b),(y,w,c,d) in combinations(prices,2):
         common=x&y
         if not common.any():
@@ -73,7 +89,8 @@ def compatible(e,board):
         # v - maximum outside X∩Y <= shared total <= v - minimum outside
         lower=np.maximum(small,np.maximum(v-b,w-d)+large)
         upper=np.minimum(large,np.minimum(v-a,w-c)+small)
-        ok &= lower<=upper
+        valid &= lower<=upper
+    ok[rows] = valid
     return ok
 
 

@@ -3,7 +3,7 @@ from unittest import TestCase
 import numpy as np
 
 from auction import hidden_beta
-from beta_train import Game, train, validation_errors
+from tools.beta_train import Game, train, validation_errors
 
 
 def sample(turn=2, known=None, label=400_000):

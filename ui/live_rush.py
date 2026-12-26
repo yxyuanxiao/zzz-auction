@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QSizePolicy, QVBoxLayout
 
 from auction.rush import VERDICTS
-from panel_widgets import LiveLabel, box, button, line, row
+from ui.widgets import LiveLabel, box, button, line, row
 
 
 class LiveRush(QFrame):
@@ -75,7 +75,7 @@ class LiveRush(QFrame):
                                "不计入建议。收益为估算值，助手不会自动抢拍。"))
 
     def refresh(self, hint):
-        from panel_views import money, percent
+        from ui.views import money, percent
 
         hint = hint or {}
         decision = hint.get("decision")

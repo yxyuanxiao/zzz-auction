@@ -23,27 +23,29 @@ $python = ".\.venv\Scripts\python.exe"
 ```powershell
 & $python -X utf8 setup_references.py --replays
 & $python -X utf8 -m automation.check_replays
-& $python -X utf8 replay.py
-& $python -X utf8 replay.py --external
+& $python -X utf8 -m tools.replay
+& $python -X utf8 -m tools.replay --external
 ```
 
-两个估价脚本分别更新 `reports/replay.json` 和 `reports/external.json`。对照面板时看 `median.mae`，对照手填工具时看 `mean.mae`。还可按需运行 `demo_collection.py`、`layout_check.py`、`clue_check.py` 检查采集、棋盘排布和线索评分。
+两个估价脚本分别更新 `reports/replay.json` 和 `reports/external.json`。对照面板时看 `median.mae`，对照手填工具时看 `mean.mae`。还可按需运行 `python -m tools.demo_collection`、`python -m tools.layout_check`、`python -m tools.clue_check` 检查采集、棋盘排布和线索评分。
+
+桌面组件在 `ui/`，离线工具在 `tools/`，独立研究在 `studies/`。从根目录按模块运行。用 `python -m tools.fit_count_prior` 核对公开棋盘遮挡模型，用 `python -m tools.beta_train --check-only --last 26` 只读比较隐藏件数、价值和可信度。
 
 ## 改动从哪里开始
 
-四项 AI 预测 Beta 由 `auction/beta.py` 组合，隐藏量复用同批数学采样，优先核对逐局前推误差，再看整局留一。运行 `python -X utf8 beta_train.py` 会读取本机已核验档案并替换该场次的 Beta 模型。测试时用临时文件。未开启采集时只读已训练模型与参考库，旧快照不补写预测。改动预测后，对照启用前后的估价、排名、限价和模拟操作，确保建议不会改变付款。
+四项 AI 预测 Beta 由 `auction/beta.py` 组合，隐藏量复用同批数学采样，优先核对逐局前推误差，再看整局留一。运行 `python -X utf8 -m tools.beta_train` 会读取本机已核验档案并替换该场次的 Beta 模型。测试时用临时文件。未开启采集时只读已训练模型与参考库，旧快照不补写预测。改动预测后，对照启用前后的估价、排名、限价和模拟操作，确保建议不会改变付款。
 
-抢拍收益比较使用 `auction/rush.py`，分红口径见 `auction/dividends.py`。运行 `python -X utf8 rush_check.py --local` 核对本机落拍结算和多加一档试算。赢家账单只在结算时核对费用，禁止当作对手报价或拍前输入。
+抢拍收益比较使用 `auction/rush.py`，分红口径见 `auction/dividends.py`。运行 `python -X utf8 -m tools.rush_check --local` 核对本机落拍结算和多加一档试算。赢家账单只在结算时核对费用，禁止当作对手报价或拍前输入。
 
 | 任务 | 入口和验证重点 |
 | --- | --- |
 | 估价、选卡 | 从 `auction.predict` 跟到 `evidence.py`、`sampling.py` 和 `information.py`。用固定的 `seed` 和 `samples` 对照同一输入的估价、警告和线索排名。 |
-| 面板或输入字段 | 统一窗口在 `assistant_ui.py`，设置和实时通道分别在 `panel_settings.py`、`panel_runner.py`，手填工具在 `panel.py`。对照 `examples/round.json` 和 `automation/session.py`。若字段需要写入记录，检查 `auction/collection.py` 的字段白名单及旧记录回放。 |
+| 面板或输入字段 | 统一窗口在 `ui/window.py`，设置和实时通道分别在 `ui/settings.py`、`ui/runner.py`，手填工具在 `panel.py`。对照 `examples/round.json` 和 `automation/session.py`。若字段需要写入记录，检查 `auction/collection.py` 的字段白名单及旧记录回放。 |
 | 读屏和操作 | `automation/vision.py` 适配外部视觉库，`skill.py` 判断整类揭示，`session.py` 管理单局状态。先用模拟帧或 [离线回放](automation/README.md#先试离线识别) 验证。升级外部库时复核 [来源版本](docs/repositories.json) 和 `HASHES`。 |
 
 ## 容易引入误判的地方
 
-- 桌面入口为 [启动拍卖助手.cmd](启动拍卖助手.cmd)。面板与 `start_collect.py` 共用 `panel_settings.py` 的初始设置和流程编号。交互脚本不读取已保存偏好。保留编号 1 手动匹配、2 全部转币、3 自选物品，避免改变旧设置的含义。
+- 桌面入口为 [启动拍卖助手.cmd](启动拍卖助手.cmd)。面板与 `start_collect.py` 共用 `ui/settings.py` 的初始设置和流程编号。交互脚本不读取已保存偏好。保留编号 1 手动匹配、2 全部转币、3 自选物品，避免改变旧设置的含义。
 - 金额用竞拍硬币。`room` 是入场费，`spent` 是本人已付的个人线索费、公共线索费和抢拍费之和，不含入场费和终拍价。手填累计投入留空或 JSON 省略 `spent` 时按 0 计算。未知线索留空，明确为零才填 `0`。件均价和每格均价分别按件数、占格数还原，保留显示精度。
 - 12×10 棋盘从左上角 `(1, 1)` 起算，末行可留空。虚线格只提供局部证据，不能逐格计件。整盘搜索耗尽预算时保留“待定”，示例排布不能反写为已观测位置。
 - 实时模式默认只读，使用数学估价。实验点击需显式开启 `--play` 并给出 `--max-bid`。上限为零只关闭终拍，购卡另受 `--clue-budget` 限制。保留 F8 停止、前台与报价复核、换局清空状态。警告时暂停付款，唯一例外为第 5 轮仅低样本且可区分模拟估值时的终拍策略，见 `auction/bidding.py`。

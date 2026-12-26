@@ -1,6 +1,6 @@
 """Read the local dataset and audit two pre-auction deductions offline.
 
-Run with python -X utf8 constraint_study.py. Only the report is written.
+Run with python -X utf8 -m studies.constraint_study. Only the report is written.
 """
 from collections import Counter
 import json

@@ -1,4 +1,4 @@
-"""用完整结算盘测试铺放求解器，默认执行 python layout_check.py。
+"""用完整结算盘测试铺放求解器，默认执行 python -m tools.layout_check。
 
 按件独立遮挡位置，只保留遮挡件的宽高和数量。原盘保证有解，任意
 满足相同约束的重排都算通过。不使用价值，不检验估价或无解盘识别率。
@@ -13,7 +13,7 @@ from time import perf_counter_ns
 from auction.packing import CODES, solve
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 REF = ROOT / 'references'
 
 

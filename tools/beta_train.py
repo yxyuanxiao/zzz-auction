@@ -99,20 +99,26 @@ def validation_errors(games, *, forward=True, recent=None):
         previous = train(training, keep_warned=True)
         per_game = defaultdict(list)
         for (x, base, label), heads in game.rows:
-            count = base["hidden_count"]
+            counts = [base["hidden_count"]] * 2
             for key in hidden_beta.FIELDS:
                 if key not in previous or key not in label:
                     continue
                 head = heads[key]
-                options = np.array(head["options"]) if "options" in head else None
-                current = {} if head.get("math_warning") else models.get(key, {})
-                estimates = [hidden_beta._head(x, fitted, base[key], head["low"],
-                                               head["high"], options)["estimate"]
-                             for fitted in (previous[key], current)]
+                options = None
                 if key == "hidden_count":
-                    count = estimates[-1]  # the two versions share the count head
+                    options = (np.array(head["options"]) if "options" in head else
+                               np.arange(head["low"], head["high"] + 1))
+                current = {} if head.get("math_warning") else models.get(key, {})
+                estimates = [
+                    hidden_beta._head(x, fitted, base[key], head["low"], head["high"],
+                                      options, use_geometry=blend)["estimate"]
+                    for fitted, blend in ((previous[key], False), (current, True))
+                ]
+                if key == "hidden_count":
+                    counts = estimates
                 else:
-                    estimates = [min(v, head["cap"]) if count else 0 for v in estimates]
+                    estimates = [min(v, head["cap"]) if count else 0
+                                 for v, count in zip(estimates, counts)]
                 per_game[key].append(tuple(abs(v-label[key]) for v in (head["estimate"], *estimates)))
         for key, pairs in per_game.items():
             errors[key].append(tuple(map(fmean, zip(*pairs))))
@@ -126,8 +132,9 @@ def check(games, *, forward=True, recent=None):
         pairs = errors[key]
         if pairs:
             a, old, b = map(fmean, zip(*pairs))
+            baseline = "不含空位校正" if key == "hidden_count" else "含警告样本训练"
             print(f"{label} · {split} · {len(pairs)} 局 · 平均绝对误差  "
-                  f"数学 {a:,.2f}   旧版 Beta {old:,.2f}   Beta {b:,.2f}")
+                  f"数学 {a:,.2f}   {baseline} {old:,.2f}   Beta {b:,.2f}")
 
 
 def build(path, room, agent, output, *, last=None):
@@ -135,7 +142,6 @@ def build(path, room, agent, output, *, last=None):
     print(f"已核验 {len(games)} 局棋盘，共 {sum(len(g.rows) for g in games)} 个回合样本")
     check(games)
     check(games, forward=False)
-    hidden = train(games)
     timeline, records = {}, {}
     history = confidence_beta.load(path, timeline=timeline, profile=(room, agent), terminal_records=records)
     confidence_beta.check(history, room, agent, timeline=timeline)
@@ -145,6 +151,10 @@ def build(path, room, agent, output, *, last=None):
         check(games, recent=set(recent))
         confidence_beta.check(history, room, agent, timeline=timeline, last=last)
         terminal_beta.check(records, timeline, last=last)
+    if output is None:
+        print("仅回测，未写入本机模型")
+        return
+    hidden = train(games)
     # A kernel model needs centres and targets only, no IDs or actual prices.
     confidence = {turn: [([float(a) for a in x], err) for x, err in rows.values()]
                   for (venue, role, turn), rows in history.items() if (venue, role) == (room, agent)}
@@ -173,10 +183,12 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--room", type=int, choices=(50000, 100000), default=50000)
     p.add_argument("--last", type=int, help="另报最近 N 局的逐局前推结果，仍使用全部历史训练")
+    p.add_argument("--check-only", action="store_true", help="只回测，不替换已有模型")
     args = p.parse_args()
     if args.last is not None and args.last < 1:
         p.error("--last 应为正整数")
     try:
-        build(LOG, args.room, "叶瞬光", beta.model_path(args.room, "叶瞬光"), last=args.last)
+        output = None if args.check_only else beta.model_path(args.room, "叶瞬光")
+        build(LOG, args.room, "叶瞬光", output, last=args.last)
     except (ValueError, OSError) as exc:
         p.error(str(exc))

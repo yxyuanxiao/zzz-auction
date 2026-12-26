@@ -65,7 +65,7 @@ class DividendTests(TestCase):
             self.assertEqual(advice(s, r, dict(f, wallet=0))["decision"], "pending")
 
     def test_one_tick_sensitivity_is_never_an_assumed_uplift(self):
-        from rush_check import response_cases
+        from tools.rush_check import response_cases
         with patch("auction.rush.market", return_value=self.market(2500000, 2000000)):
             s, r, f = example(1500000)
             a = advice(s, dict(r, high=1500000), f)

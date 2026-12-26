@@ -128,7 +128,15 @@ if ($check.ExitCode -ne 0) { throw "便携版自检失败，退出码 $($check.E
 
 ### 四项 AI 预测 Beta
 
-在「对局」开始读屏，主估价下方会出现 **AI 预测 · Beta**。蓝色数字是参考预测，鼠标悬停可查看依据。手动和自动操作都显示，精简窗口显示摘要。手填工具在「推断明细」显示摘要。四项预测都不会改变主估价、线索排序、出价上限或自动操作。
+**看整箱值多少，直接看主估价 P50。** 它已经包含隐藏藏品，无需再加任何一项。开始读屏后，主估价下方的 **AI 预测 · Beta** 会分三行显示件数和金额。
+
+- **已见 · 已定价** 只合计已读到单价、或能由图鉴和线索唯一确定单价的实线藏品。
+- **已见 · 未定价** 已经露出实线轮廓，单价还不确定。面板显示这部分藏品的合计估值。
+- **隐藏藏品** 显示还没露出实线轮廓的件数和合计价值。悬停查看数学初估、校正依据和可用的模拟区间。
+
+**分项合计** 自动把三行相加。它和 P50 可能不同，因为各项分别估算，隐藏部分还可能经过模型校正，而 P50 取每次整箱模拟结果的中位数。「≈」表示估算，「—」表示暂时无法可靠拆分或合计。旧战绩只展示当时保存的预测。
+
+手动和自动操作都显示，精简窗口显示摘要。手填工具在「推断明细」显示摘要。四项预测都不会改变主估价、线索排序、出价上限或自动操作。
 
 | 预测 | 如何理解 |
 | --- | --- |
@@ -138,6 +146,14 @@ if ($check.ExitCode -ne 0) { throw "便携版自检失败，退出码 $($check.E
 | 估价可信度 | 数学 P50 与实际箱值的绝对差不超过实际箱值 20% 的概率。典型误差取相似历史局的加权中位相对误差。算术锁价、线索冲突或同场次、角色、轮次不足 8 局时不报概率。 |
 
 样本少时先看数学值。隐藏预测用已核验的结算棋盘校正数学估计，缺少本机模型时仍显示数学结果。对手预测使用对应场次的公开参考局。
+
+**多任务棋盘 CNN · Beta** 支持新贵场的叶瞬光。实线轮廓均能定位、本机件数模型至少训练过 8 局且有可用的模拟组合时，助手会尝试读取本机 CNN。完整面板在隐藏价值下方显示棋盘预测，精简窗口可悬停查看概率。模型缺失、版本不符或数据不足时，件数仍可使用原来的空位线性回归。已知总件数时直接减去实线轮廓数。
+
+- **隐藏格**是未显露藏品预计占用的格数，**空余格**是预计没有藏品的格数。两者加上实线占格等于 120。虚线只帮助估计盘面范围。
+- **A、S、Z** 显示一个模拟组合中的隐藏件数，省略 B、C。概率统计多个模拟组合。「Z 0」与「至少 1 件隐藏 Z 有 30%」可以同时出现。
+- **隐藏价值 ≥ 200 万**只指实线轮廓之外的藏品合计。估价有警告时隐藏这两行详情。所有预测只供参考，不改变出价、选卡与整箱 P50。
+
+训练时用三个随机种子分别训练多任务 CNN 和只看几何的件数专用 CNN，按前段验证结果选择件数来源。公开棋盘来自 [JD-SkQ 的公开记录](https://github.com/JD-SkQ/auction-tycoon-mumu/blob/3b5254519f43c819a90d3210a187553e78b57317/data/elite.json)，每局随机遮挡五次。本机已核验的结算用于训练价值和概率校正。校正按任务分别验证，悬停可看本轮哪些项目采用了 CNN。
 
 进入最终拍卖后，面板有时会额外显示 **终拍整箱参考**。例如，最后一次读到的是第 2 轮线索，助手就会查看同场次、同角色、最后也读到第 2 轮的历史对局。至少有 20 局可用，且至少 60% 的数学 P50 同向偏高或偏低时，才会尝试校正。当前估价有警告、已算术锁价或缺少有效区间时不显示。最后读到的轮次不能证明谁发起了抢拍。
 
@@ -150,9 +166,12 @@ if ($check.ExitCode -ne 0) { throw "便携版自检失败，退出码 $($check.E
 有足够的结算记录后，可运行下面的命令更新新贵场模型并试算。富豪场训练时加 `--room 100000`。训练成功会替换对应场次的本机模型，保留原始记录。新模型超过 2,000,000 字节时会报错并保留旧文件。评估时优先看「逐局前推」，每局只用此前已结算的记录训练。可加 `--last 35` 单列最近 35 局的结果，最终训练仍用全部合格历史。平均绝对误差和可信度 Brier 分数都越低越好。
 
 ```powershell
-& $python -X utf8 beta_train.py
+& $python -X utf8 -m tools.beta_train
+& $python -X utf8 -m tools.train_board_cnn
 & $python -X utf8 -m auction predict examples/round.json --ai
 ```
+
+第二条命令按需训练棋盘 CNN，需要至少 50 局可复算的新贵场叶瞬光棋盘。先用较早的对局逐局验证各项校正，再用最后 20 局测试选出的组合，最后用全部可用记录重新拟合本机参数。加 `--check-only` 可只运行训练和回测，不覆盖文件。关闭采集仍能加载模型，新对局不会自动改写权重。旧战绩保留当时的预测。
 
 ### AI 抢拍建议
 
@@ -166,7 +185,7 @@ if ($check.ExitCode -ne 0) { throw "便携版自检失败，退出码 $($check.E
 - **先不抢** 会注明原因，例如估价不稳、竞争太强、相似局不足或抢拍费抵消了优势。**待核实** 表示缺少可靠的费用、按钮、倒计时或资金读数。检测到抢拍公示或疑似扣费时，停止本局抢拍建议。
 - 新贵场的抢拍率估计从当前阶段到本轮结束前有对手抢拍的可能性。富豪场只有回合记录，提前率包含所有人的提前终拍。两者都不能当作你的中标率。估算未计入未来购卡和新线索的价值。历史上的抢拍局本身可能更热门，无法据此证明主动抢拍会让对手多出价。
 
-抢拍模型直接读取本地参考库，不需手动训练。用 `& $python -X utf8 rush_check.py` 可检查历史真实箱值已知时的五折留出结果。加 `--local` 可只读核对本机落拍分红、终拍首帧预测及多加一档的影响。详见[估算方法与数据限制](automation/README.md#提前竞拍建议)。
+抢拍模型直接读取本地参考库，不需手动训练。用 `& $python -X utf8 -m tools.rush_check` 可检查历史真实箱值已知时的五折留出结果。加 `--local` 可只读核对本机落拍分红、终拍首帧预测及多加一档的影响。详见[估算方法与数据限制](automation/README.md#提前竞拍建议)。
 
 ### 自动匹配与连局
 
@@ -263,11 +282,11 @@ if ($check.ExitCode -ne 0) { throw "便携版自检失败，退出码 $($check.E
 
 ```powershell
 $python = ".\.venv\Scripts\python.exe"
-& $python -X utf8 forecast_check.py
+& $python -X utf8 -m tools.forecast_check
 foreach ($seed in 341,541,741) {
-    & $python -X utf8 clue_replay.py --seed $seed --draws 1 --output "local/clues-$seed.json"
+    & $python -X utf8 -m tools.clue_replay --seed $seed --draws 1 --output "local/clues-$seed.json"
 }
-& $python -X utf8 clue_report.py local/clues-341.json local/clues-541.json local/clues-741.json
+& $python -X utf8 -m tools.clue_report local/clues-341.json local/clues-541.json local/clues-741.json
 ```
 
 ## 本机记录与隐私
@@ -277,7 +296,8 @@ foreach ($seed in 341,541,741) {
 | 本地路径 | 内容 |
 | --- | --- |
 | `local/panel_settings.json` | 面板偏好和运行参数，关闭采集也会保存 |
-| `local/beta-50000-叶瞬光.json`、`local/beta-100000-叶瞬光.json` | 新贵场、富豪场的本机 Beta 模型，由 `beta_train.py` 生成 |
+| `local/beta-50000-叶瞬光.json`、`local/beta-100000-叶瞬光.json` | 新贵场、富豪场的本机 Beta 模型，由 `tools/beta_train.py` 生成 |
+| `local/board-cnn-50000-叶瞬光.json` | 可选的多任务棋盘神经网络、启用的校正项及回测摘要，由 `tools/train_board_cnn.py` 生成 |
 | `local/matches.jsonl` | 按局号追加的拍前快照、候选线索、操作、确认、结算和停止原因 |
 | `local/collector_status.json` | 采集器的本机状态和心跳 |
 | `local/automation_diagnostics.jsonl` | 同时开启自动操作和采集时的启动、界面、点击尝试及停止原因 |
@@ -296,7 +316,18 @@ foreach ($seed in 341,541,741) {
 
 ## 开发与测试
 
-运行测试和离线分析的步骤见[维护指南](AGENT.md)。[算法调研](docs/算法调研.md)介绍了估价方法和数据来源。
+日常启动仍用 [启动拍卖助手.cmd](启动拍卖助手.cmd) 或 [panel.py](panel.py)。从项目根目录执行离线命令，使用与启动助手相同的 Python 虚拟环境。
+
+| 目录 | 用途 | 常用入口 |
+| --- | --- | --- |
+| [auction/](auction/) | 数学估价、线索评分、Beta 预测与采集 | [predict](auction/__init__.py)、[Beta](auction/beta.py) |
+| [automation/](automation/) | 读屏、对局状态与操作保护 | [单局流程](automation/session.py) |
+| [ui/](ui/) | 桌面窗口、实时面板、设置和回放 | [主窗口](ui/window.py)、[实时界面](ui/live.py) |
+| [tools/](tools/) | 训练、回测、校验和报告 | `python -m tools.beta_train --check-only --last 26` 只回测，不替换模型 |
+| [studies/](studies/) | 离线研究与假设验证 | `python -m studies.box_prior_study --help` |
+| [tests/](tests/) | 估价、UI 及工具测试 | `python -m unittest discover -s tests` |
+
+原来直接运行的离线脚本改用模块路径。例如 `python -m tools.replay --external` 运行外部回放，`python -m tools.fit_count_prior` 从公开数据重算并核对空位模型系数。其他测试和离线分析见[维护指南](AGENT.md)。[算法调研](docs/算法调研.md)介绍了估价方法和数据来源。
 
 ## 数据来源与许可
 

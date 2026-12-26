@@ -12,10 +12,10 @@ from PySide6.QtWidgets import QApplication, QLabel
 
 from auction import _distribution, predict
 from auction.collection import Collector, snapshot
-from panel_distribution import ValueDistribution
-from panel_history import recent_matches
-from panel_views import Views
-from panel_widgets import DARK, LIGHT, Page, style
+from ui.distribution import ValueDistribution
+from ui.history import recent_matches
+from ui.views import Views
+from ui.widgets import DARK, LIGHT, Page, style
 
 
 STATE = dict(room=50000, agent="叶瞬光", round=1)

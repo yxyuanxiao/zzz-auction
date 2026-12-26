@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from panel_history import auto_events, recent_matches, summarize
+from ui.history import auto_events, recent_matches, summarize
 
 
 def event(mid, minute, *, turn=1, stage="线索购买", median=1700, actual=None, **kw):
@@ -105,7 +105,7 @@ class PanelHistoryTests(unittest.TestCase):
         board = dict(image="saved.png")
         self.write(event("a", 1), event("a", 2, actual=2000, won=True, net=800, expense=1200,
                                        settlement_board=board))
-        with patch("panel_history.receipt_issue", return_value=reason):
+        with patch("ui.history.receipt_issue", return_value=reason):
             rows = list(auto_events(self.log))
             game, = recent_matches(self.log)
         self.assertEqual(rows[0], game["settlement"])

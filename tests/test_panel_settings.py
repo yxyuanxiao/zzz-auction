@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from panel_settings import Settings, load_settings, save_settings
+from ui.settings import Settings, load_settings, save_settings
 
 
 class PanelSettingsTests(unittest.TestCase):

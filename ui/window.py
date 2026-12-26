@@ -13,13 +13,13 @@ from PySide6.QtWidgets import (QApplication, QFrame, QMessageBox, QSizeGrip, QVB
                                QWidget)
 
 from auction.metadata import LOG
-from panel_live import LivePage
-from panel_form import Preferences, agent_picker
-from panel_history import recent_matches
-from panel_runner import Runner
-from panel_settings import FLOWS, Settings, load_settings, save_settings
-from panel_views import Views, bid_mode_summary, bid_summary, money, public_bid_summary
-from panel_widgets import DARK, LIGHT, Page, box, button, icon, label, line, row, style
+from ui.live import LivePage
+from ui.form import Preferences, agent_picker
+from ui.history import recent_matches
+from ui.runner import Runner
+from ui.settings import FLOWS, Settings, load_settings, save_settings
+from ui.views import Views, bid_mode_summary, bid_summary, money, public_bid_summary
+from ui.widgets import DARK, LIGHT, Page, box, button, icon, label, line, row, style
 
 
 class Handle(QFrame):
@@ -417,7 +417,8 @@ class Assistant(QWidget, Views):
             self.recent_card(page, self.last_game)
         elif not self.snap:
             stack = page.card(self.title("怎样看懂估价"))
-            for title, note in (("整箱估价", "取模拟价值的中位数，P10 到 P90 表示模拟结果的中间八成。"),
+            for title, note in (("整箱估价", "看 P50，已包含所有已见和隐藏藏品，无需再相加。"),
+                                ("分项合计", "已定价金额、已见未定价估值和隐藏估值之和。各项单独估算，合计可能与 P50 不同。"),
                                 ("实战校准", "有足够对局时，根据历史误差扩展模拟区间，仅供参考。"),
                                 ("线索优先级", "按减少的估价误差扣除成本排序，跳过重复线索。"),
                                 ("上限为 0", "模拟估值完全相同、排布无法核实或扣费后低于起拍价时，建议暂不出价。")):
@@ -449,7 +450,7 @@ class Assistant(QWidget, Views):
         else:
             exe = Path(sys.executable).with_name("pythonw.exe")
             command = [str(exe if exe.exists() else sys.executable),
-                       "-X", "utf8", str(Path(__file__).with_name("panel.py")), "--manual"]
+                       "-X", "utf8", str(Path(__file__).resolve().parents[1] / "panel.py"), "--manual"]
         try:
             self.manual_process = subprocess.Popen(command, env=env)
         except OSError as exc:

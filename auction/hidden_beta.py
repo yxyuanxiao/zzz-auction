@@ -4,6 +4,7 @@ import math
 import numpy as np
 
 from .catalog import A, PAD, V
+from .count_prior import estimate as geometry_count
 
 
 FIELDS = ("hidden_count", "hidden_value")
@@ -21,7 +22,8 @@ def features(state, result, count, value):
     return np.array([state["round"], len(items), sum(i.get("w", 0)*i.get("h", 0) for i in items),
                      sum(i.get("q") == "S" for i in items), sum(i.get("q") == "Z" for i in items),
                      count, value/mid, math.log(mid), (result["high"]-result["low"])/mid,
-                     math.log1p(result.get("effective_samples") or 0), len(facts)])
+                     math.log1p(result.get("effective_samples") or 0), len(facts),
+                     geometry_count(state)])
 
 
 def fit(groups, *, legacy_value=False):
@@ -87,17 +89,26 @@ def _adjust(model, x, base):
     return (.5 if compact else .25)*math.exp(x[7])*shift
 
 
-def _head(x, model, base, lo, hi, options=None):
+def _head(x, model, base, lo, hi, options=None, *, use_geometry=True):
     """Constrain even a learned correction to the sampled P10–P90 band."""
     n = model.get("support", 0)
     value = base
     if n >= MIN_MATCHES and hi > lo:
         value += _adjust(model, x, base)
     value = round(min(hi, max(lo, value)))
+    blended = (use_geometry and options is not None and n >= MIN_MATCHES
+               and hi > lo and len(x) > 11 and x[11] >= 0)
+    if blended:
+        # The residual model and the public prior get equal weight. Project
+        # their combined estimate back onto the actual discrete support.
+        value = round(min(hi, max(lo, (value + x[11]) / 2)))
     if options is not None:
         value = int(options[np.abs(options - value).argmin()])
+    reason = f"本机 {n} 局校正" if n else "仅数学采样，缺少本场次模型"
+    if blended:
+        reason += "，结合棋盘空位估计"
     return dict(status="limited" if n < 30 else "ok", estimate=value, low=lo, high=hi,
-                base=base, support=n, reason=(f"本机 {n} 局校正" if n else "仅数学采样，缺少本场次模型"))
+                base=base, support=n, reason=reason)
 
 
 def _fixed(n, reason):
@@ -106,6 +117,44 @@ def _fixed(n, reason):
 
 def _band(values):
     return tuple(map(round, np.quantile(values, [.1, .5, .9], method="nearest")))
+
+
+def value_breakdown(state, result, evidence, parts, heads):
+    """Split visible items by price certainty. Do not infer known prices from P50."""
+    n = len(state.get('items', ()))
+    known = amount = lower = upper = 0
+    # Extra slots reserved by the solver are still in the hidden prediction.
+    for pool in evidence.pools[:n]:
+        prices = V[pool]
+        lo, hi = int(prices.min()), int(prices.max())
+        if lo == hi:
+            known += 1
+            amount += lo
+        else:
+            lower += lo
+            upper += hi
+    rest = n - known
+    visible = 0 if not rest else None
+    value = heads['hidden_value']
+    hidden = value.get('estimate')
+    locked = result.get('mode') == '算术锁价'
+    if rest and not result.get('warnings'):
+        if value.get('status') == 'exact' and hidden == 0:
+            visible = result['median'] - amount
+        elif 'box_values' in parts and 'hidden_value' in parts:
+            # Subtract within each paired draw before taking a median. The
+            # independently corrected hidden estimate never sets this price.
+            visible = round(float(np.median(parts['box_values'] - parts['hidden_value']))) - amount
+        if visible is not None:
+            visible = min(upper, max(lower, visible))
+    subtotal = None
+    if type(hidden) is int and visible is not None and not result.get('warnings'):
+        subtotal = amount + visible + hidden
+        if (not evidence.floor <= subtotal <= evidence.ceiling
+                or locked and subtotal != result['median']):
+            subtotal = None
+    return dict(priced_count=known, priced_value=amount, unpriced_count=rest,
+                unpriced_value=visible, total=subtotal, locked=locked)
 
 
 def predict(state, result, evidence, board, parts, models):

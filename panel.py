@@ -6,17 +6,22 @@ if __name__ == "__main__" and "--check-bundle" in sys.argv and getattr(sys, "fro
     import json
     from app_paths import BUNDLE_ROOT
     from auction import predict
+    from auction.beta import Beta
     from automation.vision import load_reader
+    from ui.window import Assistant
     from windows_capture import WindowsCapture
 
     load_reader()
-    predict(json.loads((BUNDLE_ROOT / "examples/round.json").read_bytes()), samples=512)
+    sample = json.loads((BUNDLE_ROOT / "examples/round.json").read_bytes())
+    # Import the desktop graph and exercise the read-only branch without
+    # opening a window, loading a personal archive or starting capture.
+    predict(sample, samples=512, beta=Beta(50000, "叶瞬光"))
     sys.exit(0)
 
 
 if __name__ == "__main__" and "--manual" not in sys.argv:
     try:
-        from assistant_ui import main
+        from ui.window import main
         main()
     except Exception as exc:
         if sys.stderr is not None:
@@ -42,7 +47,7 @@ from auction.beta import Beta, summary as beta_summary
 from auction.boards import load_crop
 from auction.metadata import GRADES, GROUPS
 from auction.receipts import receipt_bids
-from panel_history import auto_events, calibrated_interval, calibration_note
+from ui.history import auto_events, calibrated_interval, calibration_note
 
 
 BG, CARD, FIELD, EDGE = "#14181c", "#20272c", "#2b343b", "#3c484f"

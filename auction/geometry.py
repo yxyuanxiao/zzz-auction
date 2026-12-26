@@ -8,6 +8,12 @@ import numpy as np
 from .catalog import A, SHAPE, GRADES, CATS, MASK, normalize_cat
 
 
+# Every catalogue item of the same oriented shape has identical capacity
+# costs. Padding is its own group with zero cost.
+_SHAPES, _FIRST, _INDEX = np.unique(SHAPE, return_index=True, return_inverse=True)
+_INDEX = _INDEX.ravel()
+
+
 @lru_cache(None)
 def rectangles(code):
     w,h = divmod(int(code),10)
@@ -189,6 +195,9 @@ class Grid:
             # w×h rectangles, so capacities apply to mixed sizes as well.
             cost = ((SHAPE//10)//w)*((SHAPE%10)//h)
             self.cuts.append((cost,capacity(choices,w,h)))
+        if self.cuts:
+            self._costs = np.stack([cost[_FIRST] for cost,_ in self.cuts], axis=1)
+            self._caps = np.array([cap for _,cap in self.cuts])
         # A single isolated cell can only be occupied by a 1x1 object.
         connected = self.used
         for code in (12,21):
@@ -275,9 +284,12 @@ class Grid:
             return
         unplaced = board[:,[i for i in range(board.shape[1]) if i not in self.placed]]
         if self.cuts:
-            overflow = np.zeros(len(board))
-            for cost,cap in self.cuts:
-                np.maximum(overflow,cost[unplaced].sum(1)-cap,out=overflow)
+            # Histogram once per row rather than scanning the whole board
+            # for each capacity inequality. Preserve exact integer counts.
+            width = len(_SHAPES)
+            keys = _INDEX[unplaced] + np.arange(len(board))[:,None]*width
+            hist = np.bincount(keys.ravel(), minlength=len(board)*width).reshape(-1,width)
+            overflow = (hist @ self._costs - self._caps).max(axis=1).clip(min=0)
             # This is an approximate proposal. Penalise the worst violation
             # once instead of multiplying penalties on nested shape families.
             logw -= 1.5*overflow

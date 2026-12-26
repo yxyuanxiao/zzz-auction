@@ -6,7 +6,7 @@ from auction.bidding import (NORMAL_BIDS, MIN_BID_SECONDS, MAX_BID_SECONDS, MIN_
                              MIN_PUBLIC_STOP_SECONDS, MAX_PUBLIC_STOP_SECONDS)
 from automation.__main__ import NO_RECORD_NOTE, collect
 from automation.session import ROOMS
-from panel_settings import FLOWS, Settings
+from ui.settings import FLOWS, Settings
 
 
 def integer(prompt, low, high, default):

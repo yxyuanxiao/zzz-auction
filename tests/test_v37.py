@@ -14,7 +14,7 @@ from auction.card_decision import Decision
 from auction.card_value import Draws
 from auction.metadata import DATA
 from auction.review_labels import recover, review_lines, numeric_answers, supplement
-from clue_replay import displays, inject
+from tools.clue_replay import displays, inject
 from tests.test_boards import receipt, STATE, TOTAL
 
 

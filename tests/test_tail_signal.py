@@ -7,7 +7,7 @@ from auction.collection import Collector, snapshot
 from auction.tail_signal import note, scenario
 from automation.session import Match
 from automation.test_session import final, purchase, stable
-from tail_replay import observed
+from tools.tail_replay import observed
 
 STATE = dict(room=50000, agent="叶瞬光", round=5)
 RESULT = dict(median=4200000, low=2600000, high=5900000,
@@ -73,7 +73,7 @@ class TailTests(TestCase):
         self.assertIsNone(list(observed([first]))[0][1]['turn'])
 
     def test_report_does_not_use_future_prices_or_labels(self):
-        from tail_report import values, summary
+        from tools.tail_report import values, summary
         run = dict(m=4200000, lo=2600000, hi=5900000, mean=4400000, warn=False,
                    grid=[5100000]*101, mode='约束采样', joint=4100000, p=.21)
         frame = dict(turn=2, index=0, quote=None, sec=29)

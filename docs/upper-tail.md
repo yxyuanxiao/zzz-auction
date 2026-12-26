@@ -10,8 +10,8 @@
 
 ```powershell
 $python = ".\.venv\Scripts\python.exe"
-& $python -X utf8 tail_replay.py --workers 3 --seeds 341 541 741 1049 2081 4099
-& $python -X utf8 tail_report.py
+& $python -X utf8 -m tools.tail_replay --workers 3 --seeds 341 541 741 1049 2081 4099
+& $python -X utf8 -m tools.tail_report
 ```
 
 在 `local/tail-report.html` 查看结果。按首次出现终拍画面时的棋盘逐局复算，以先前最后一次线索观测分组。每局先合并多次模拟误差，再对各局等权。对手出价只作同时点备注。拆分隐藏金额需要经过核验的结算盘，标签范围超过箱价 2% 时跳过。

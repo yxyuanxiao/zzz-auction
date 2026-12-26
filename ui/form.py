@@ -7,8 +7,8 @@ from PySide6.QtWidgets import QButtonGroup, QComboBox, QLabel, QLineEdit, QSlide
 from auction.bidding import (LOW_SAMPLE_BIDS, MAX_BID_SECONDS, MAX_PUBLIC_STOP_SECONDS, MIN_BID_SECONDS,
                              MIN_FINAL_STOP_SECONDS, MIN_PUBLIC_STOP_SECONDS, NORMAL_BIDS)
 from auction.metadata import AGENTS, DATA, LIVE_AGENTS
-from panel_settings import FLOWS, Settings
-from panel_widgets import Page, Toggle, box, button, icon, line, row
+from ui.settings import FLOWS, Settings
+from ui.widgets import Page, Toggle, box, button, icon, line, row
 
 
 AUTO_FIELDS = ("public_bid_cap", "public_stop_seconds", "max_bid", "final_stop_seconds")

@@ -7,7 +7,7 @@ from unittest.mock import patch
 from auction import predict, record
 from auction.catalog import DATA, ROOMS, CLUES, ROOT, prior
 from auction.evidence import Evidence
-from replay import known_facts
+from tools.replay import known_facts
 
 
 class AuctionTests(unittest.TestCase):

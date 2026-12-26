@@ -21,6 +21,9 @@ BLACK = sum(1 << i for i in range(120) if (i//12+i%12)%2)
 if hasattr(int, "bit_count"):
     pop = int.bit_count
 else:
+    # On Python 3.9 the fallback allocates a binary string. Search repeatedly
+    # visits the same origin masks across distinct shape multisets.
+    @lru_cache(16384)
     def pop(bits):  # Python 3.9
         return bin(bits).count("1")
 

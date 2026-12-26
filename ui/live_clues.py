@@ -2,8 +2,8 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QSizePolicy, QVBoxLayout
 
-from panel_views import clue_name, money, public_bid_summary
-from panel_widgets import LiveLabel, line, row
+from ui.views import clue_name, money, public_bid_summary
+from ui.widgets import LiveLabel, line, row
 
 
 def _entries(snap):

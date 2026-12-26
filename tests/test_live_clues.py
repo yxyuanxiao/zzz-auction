@@ -5,10 +5,10 @@ from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication, QLabel
 
-from panel_live_clues import LiveClues
-from panel_settings import Settings
-from panel_views import Views
-from panel_widgets import DARK, LIGHT, Page, style
+from ui.live_clues import LiveClues
+from ui.settings import Settings
+from ui.views import Views
+from ui.widgets import DARK, LIGHT, Page, style
 
 
 class LiveClueTests(TestCase):

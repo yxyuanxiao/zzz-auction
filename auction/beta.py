@@ -25,6 +25,7 @@ class Beta:
         self.profile = room, agent
         self.hidden = hidden or {}
         self.history = history
+        self.cnn = None
         self._pending = None
         self.history_future = None
 
@@ -73,12 +74,20 @@ class Beta:
                 history = load(archive)
             except ERRORS:
                 pass
-        return cls(room, agent, hidden, history)
+        model = cls(room, agent, hidden, history)
+        # An explicitly supplied model is isolated from the user's live files.
+        if path is None and hidden and (room, agent) == (50000, "叶瞬光"):
+            try:
+                from . import board_cnn
+                model.cnn = board_cnn.load()
+            except ERRORS:
+                pass
+        return model
 
     def estimate(self, state, result, evidence, board, parts):
         if self._pending is not None:
             model = self.load(*self.profile, **self._pending)
-            self.hidden, self.history = model.hidden, model.history
+            self.hidden, self.history, self.cnn = model.hidden, model.history, model.cnn
             self._pending = None
         same = self.profile == (state["room"], state["agent"])
         try:
@@ -87,6 +96,19 @@ class Beta:
         except ERRORS:
             error = unavailable("隐藏预测暂不可用")
             out = dict(hidden_count=error, hidden_value=error)
+        if same and self.cnn:
+            try:
+                from .board_cnn import enrich
+                out = enrich(self.cnn, state, result, evidence, board, parts, out,
+                             self.hidden.get('hidden_count', {}))
+            except ERRORS:
+                # Keep the original RBF and linear estimates if the optional model fails.
+                pass
+        try:
+            from .hidden_beta import value_breakdown
+            out['breakdown'] = value_breakdown(state, result, evidence, parts, out)
+        except ERRORS:
+            pass
         return self.refresh(state, result, out)
 
     def refresh(self, state, result, previous, extra=None):
@@ -115,6 +137,13 @@ class Beta:
         except ERRORS:
             confidence = unavailable("可信度模型暂不可用")
         data = dict(previous, version=VERSION, opponent=opponent, confidence=confidence)
+        # Session checks can add a conflict after the board has been estimated.
+        if result.get('warnings'):
+            data.pop('board_cnn', None)
+            if data.get('breakdown'):
+                split = data['breakdown']
+                data['breakdown'] = dict(split, total=None,
+                                         unpriced_value=None if split['unpriced_count'] else 0)
         # A cached board can be reused after leaving the bidding screen.
         data.pop("terminal", None)
         try:
@@ -125,6 +154,14 @@ class Beta:
         except ERRORS:
             pass
         return data
+
+
+def board_note(data):
+    row = data.get('board_cnn')
+    if not isinstance(row, dict) or not all(type(row.get(k)) is int for k in ('cells','empty','A','S','Z')):
+        return ''
+    return (f"隐藏 {row['cells']} 格  ·  空余 {row['empty']} 格  ·  "
+            f"A {row['A']}  S {row['S']}  Z {row['Z']}")
 
 
 def summary(data):
@@ -139,8 +176,19 @@ def summary(data):
         if rival.get("at_quote"):
             quote += " · 按现价落拍净收益试算 P50 " + number(rival["at_quote"].get("net"))
     ref = data.get("terminal")
-    return ("AI 预测 Beta · 隐藏 " + number(data["hidden_count"].get("estimate"), " 件")
+    board = board_note(data)
+    split = data.get('breakdown')
+    seen = total = ''
+    if split:
+        seen = (" · 已见已定价 " + number(split['priced_count'], " 件")
+                + " 共 " + number(split['priced_value'])
+                + " · 已见未定价 " + number(split['unpriced_count'], " 件")
+                + " 估计 " + number(split['unpriced_value']))
+        if split['total'] is not None:
+            total = " · 分项合计 " + number(split['total'])
+    return ("AI 预测 Beta" + seen + " · 隐藏 " + number(data["hidden_count"].get("estimate"), " 件")
             + " · 隐藏价值 " + number(data["hidden_value"].get("estimate"))
-            + " · " + quote
+            + total + " · 整箱 P50 已含隐藏价值"
+            + (" · CNN " + board if board else "") + " · " + quote
             + " · P50 误差不超 20% 的概率 " + confidence
             + (" · 终拍整箱参考 " + number(ref.get("estimate")) if ref else ""))

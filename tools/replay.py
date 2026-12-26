@@ -137,9 +137,9 @@ def run(external=False,network=False):
     v2 = {r['match_id']:r for r in json.loads(old2.read_bytes())['rows']} if old2.exists() else {}
     events, rows = [], []
     if external:
-        from external import games
+        from tools.external import games
         if network and not model.exists():
-            raise ValueError('先运行 python replay.py 生成回放模型')
+            raise ValueError('先运行 python -m tools.replay 生成回放模型')
         stream = ((mid,state,actual,None,None,None) for mid,state,actual in games())
     else:
         stream = first_final()

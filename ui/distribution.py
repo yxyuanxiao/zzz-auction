@@ -3,7 +3,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QLayout, QSizePolicy, QWidget
 
-from panel_widgets import box, row
+from ui.widgets import box, row
 
 
 def _bins(result):

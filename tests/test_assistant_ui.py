@@ -12,9 +12,9 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QLabel
 
-from assistant_ui import Assistant
-from panel_board import Board
-from panel_settings import Settings, load_settings, save_settings
+from ui.window import Assistant
+from ui.board import Board
+from ui.settings import Settings, load_settings, save_settings
 
 
 class LauncherTests(unittest.TestCase):
@@ -32,7 +32,7 @@ class LauncherTests(unittest.TestCase):
 import runpy, sys
 from pathlib import Path
 from PySide6.QtCore import QTimer
-import assistant_ui as ui
+import ui.window as ui
 folder = Path(sys.argv[1])
 sys.stderr = (folder/'start.log').open('w', encoding='utf8')
 class TestDir:
@@ -444,7 +444,7 @@ class WindowTests(unittest.TestCase):
 
     def test_manual_live_advice_without_writing_or_reading_an_archive(self):
         save_settings(self.path, Settings(record=False, games=0))
-        with patch("assistant_ui.recent_matches", side_effect=AssertionError("unexpected read")):
+        with patch("ui.window.recent_matches", side_effect=AssertionError("unexpected read")):
             w = self.open()
             w.start()
             self.send(("game","1"), ("row",snap()), ("status","估价中 · 第 3 轮 · 线索购买"),
@@ -471,8 +471,11 @@ class WindowTests(unittest.TestCase):
         w = self.open()
         w.go(1)
         w.review(w.matches[0])
-        for phrase in ("拍前 AI 预测", "Beta", "13 件", "891,000", "数学 992,000", "2,462,000", "61%", "45%"):
+        for phrase in ("拍前 AI 预测", "Beta", "13 件", "891,000", "2,462,000", "61%", "45%"):
             self.assertIn(phrase, self.display())
+        self.assertNotIn("分项合计", self.display())
+        self.assertNotIn("992,000", self.display())
+        self.assertTrue(any("数学初估 992,000" in x.toolTip() for x in w.page.findChildren(QLabel)))
         w.start()
         self.send(("game", "1"), ("row", row), ("status", "记录中 · 第 3 轮 · 线索购买"))
         self.assertIn("估价可信度", self.display())
@@ -481,6 +484,38 @@ class WindowTests(unittest.TestCase):
             self.assertIn(phrase, self.display())
         self.send(("game", "2"), ("row", snap()), ("status", "记录中 · 第 3 轮 · 线索购买"))
         self.assertNotIn("891,000", self.display())
+
+    def test_multitask_cnn_on_live_compact_and_replay(self):
+        row = snap()
+        row["result"]["beta"] = dict(
+            hidden_count=dict(base=16, estimate=14, support=36, before_cnn=15),
+            hidden_value=dict(estimate=948500, base=969500, support=33),
+            breakdown=dict(priced_count=2, priced_value=170000, unpriced_count=4,
+                           unpriced_value=54000, total=1172500, locked=False),
+            opponent={}, confidence={},
+            board_cnn=dict(cells=32, empty=12, A=4, S=2, Z=0, p_z=.21, p_high=.12,
+                           threshold=2000000, used=["count", "cells", "A", "p_high"]))
+        self.log.write_text(json.dumps(row)+"\n", encoding="utf8")
+        w = self.open()
+        w.go(1)
+        w.review(w.matches[0])
+        self.assertIn("隐藏 32 格", self.display())
+        w.start()
+        self.send(("game", "1"), ("row", row), ("status", "记录中"))
+        for token in ("整箱 P50 已含隐藏价值", "已见 · 已定价", "170,000", "已见 · 未定价",
+                      "≈ 54,000", "预计 14 件", "≈ 948,500", "分项合计", "≈ 1,172,500",
+                      "A 4  S 2  Z 0", "空余 12 格", "至少 1 件隐藏 Z", "21%", "≥ 200 万", "12%"):
+            self.assertIn(token, self.display())
+        self.assertNotIn("CNN", self.display())
+        self.assertNotIn("数学 16 件", self.display())
+        self.assertTrue(any("CNN 校正前 15 件" in x.toolTip() for x in w.page.findChildren(QLabel)))
+        w.toggle_compact()
+        self.assertIn("隐藏 32 格", self.display())
+        self.assertIn("1,172,500", self.display())
+        self.assertIn("无需加到 P50", self.display())
+        self.send(("game", "2"), ("row", snap()), ("status", "新局"))
+        self.assertNotIn("隐藏 32 格", self.display())
+        self.assertNotIn("1,172,500", self.display())
 
     def test_beta_uses_price_scenario_only_when_forecast_is_missing(self):
         row = snap()

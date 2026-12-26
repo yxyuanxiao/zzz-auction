@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication
 
-from panel_board import Board
+from ui.board import Board
 
 
 class BoardTests(unittest.TestCase):

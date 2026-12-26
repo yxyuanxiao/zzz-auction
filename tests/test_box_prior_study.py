@@ -9,7 +9,7 @@ import numpy as np
 from auction import packing, predict
 from auction.catalog import DATA
 from auction.evidence import Evidence
-from box_prior_study import LEVELS, adjusted, load_finals, replay, summarize
+from studies.box_prior_study import LEVELS, adjusted, load_finals, replay, summarize
 
 
 class PrefixMinimumTests(unittest.TestCase):

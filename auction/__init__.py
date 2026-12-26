@@ -129,6 +129,9 @@ def predict(state, *, use_ai=False, seed=341, samples=4096, beta=None):
         from .neural import estimate
         result['ai'] = estimate(state,result)
     if beta is not None:
+        if board is not None:
+            # Aligned with the hidden subtotals, never stored in the snapshot.
+            parts["box_values"] = y
         result["beta"] = beta.estimate(state, result, e, board, parts)
     if not exact and state['round'] == 5:
         from .intervals import reference

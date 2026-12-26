@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>终拍估价复盘 · 拍卖助手</title>
+<style>
+:root {
+  color-scheme:light dark;
+  --bg:#f0f3f8;--paper:#fff;--field:#f6f8fc;--line:#dde4ef;--ink:#18253c;
+  --muted:#63738c;--accent:#925b06;--tint:#fff4d9;--gold:#d59216;--blue:#426cca;
+  --good:#008064;--bad:#bd4050;--sky:#edf3ff;
+}
+@media(prefers-color-scheme:dark) {
+  :root {
+    --bg:#141b26;--paper:#202937;--field:#293445;--line:#39475c;--ink:#edf3fd;
+    --muted:#a2b1c7;--accent:#ffcc6a;--tint:#403523;--gold:#ffc45b;--blue:#8cb3ff;
+    --good:#61d9b4;--bad:#ff8c95;--sky:#263b5d;
+  }
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 "Segoe UI","Microsoft YaHei UI",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1220px;margin:auto;padding:24px}
+header,.line,.legend{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1,h2,p{margin:0} h1{font-size:24px;letter-spacing:.02em} h2{font-size:16px}
+p,small,label,.legend,footer{font-size:13px;color:var(--muted)}
+.flag{display:inline-block;background:var(--tint);color:var(--accent);font-weight:600;border-radius:7px;padding:4px 9px}
+section,.stat{background:var(--paper);padding:16px 18px;border:1px solid var(--line);border-radius:14px}
+section,.stats,footer{margin-top:14px}
+.controls,.stats{display:grid;gap:12px;grid-template-columns:1.75fr repeat(4,1fr)}
+.stats{grid-template-columns:repeat(4,1fr)}
+.stat strong{display:block;font-size:25px;line-height:1.5}
+select,button{cursor:pointer;border:1px solid var(--line);font:inherit;background:var(--field);color:var(--ink);border-radius:8px}
+select{width:100%;padding:7px 6px;margin-top:4px;font-weight:600}
+button{padding:5px 10px}
+button[aria-pressed=true]{border-color:var(--gold);background:var(--tint);color:var(--accent)}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+#note{margin-top:10px} #sample{font-weight:600;color:var(--accent)}
+.good{color:var(--good)}.bad{color:var(--bad)}
+.legend{justify-content:flex-start;gap:17px;margin:10px 0 4px}
+.legend span:before{display:inline-block;content:"";width:10px;height:10px;border-radius:3px;margin-right:6px;background:var(--blue)}
+.legend span:nth-child(2):before,.candidate{background:var(--gold)}
+.legend span:nth-child(3):before{border-radius:50%;background:var(--ink)}
+.scroll{overflow-x:auto;scrollbar-width:thin}
+#plot{display:flex;height:192px;margin-top:13px;padding:0 0 29px 48px;position:relative}
+.tick{position:absolute;left:0;right:0;border-top:1px dashed var(--line);pointer-events:none}
+.tick b{position:absolute;left:0;top:-12px;font-size:12px;font-weight:400;background:var(--paper);color:var(--muted);padding-right:6px}
+.column{border:0;background:none;flex:1;position:relative;padding:0;border-radius:5px 5px 0 0;outline-offset:-2px}
+.column.on,.column:hover,tbody tr.on,tbody tr:hover{background:var(--sky)}
+.column i{position:absolute;bottom:0;width:min(28%,20px);border-radius:4px 4px 0 0}
+.base{right:52%;background:var(--blue)} .candidate{left:52%}
+.column em{position:absolute;left:50%;width:9px;height:9px;background:var(--ink);transform:translate(-50%,50%);border-radius:50%;box-shadow:0 0 0 2px var(--paper)}
+.column span{position:absolute;top:100%;left:50%;transform:translate(-50%,4px);font-size:12px;color:var(--muted)}
+#detail{padding:8px 10px;background:var(--field);border-radius:8px;min-height:36px;color:var(--ink)}
+table{width:100%;border-collapse:collapse;white-space:nowrap;margin:8px 0;font-size:13px}
+td,th{text-align:right;padding:8px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:500;background:var(--field)}
+td:first-child,th:first-child{text-align:left}
+td:nth-child(8){font-weight:650}
+footer{padding:0 3px}
+@media(max-width:900px){
+  main{padding:12px}.stats,.controls{gap:8px;grid-template-columns:repeat(2,1fr)}
+  label:first-child{grid-column:1/-1} section,.stat{padding:12px}
+  .stat strong{font-size:21px}h1{font-size:21px}
+}
+</style>
+<main>
+  <header>
+    <div><h1>终拍估价复盘</h1><p>新贵场 · 叶瞬光　按首个终拍画面重算，每局只计一次</p></div>
+    <span class="flag">离线探索 · 未用于自动出价</span>
+  </header>
+  <section>
+    <div class="controls">
+      <label>对照方法<select id="method">
+        <option value="weighted">小网络 · 候选重新加权</option>
+        <option value="scaled">轮次倍率 · 整箱</option>
+        <option value="scaled_part">轮次倍率 · 仅未定位部分</option>
+        <option value="partial">小网络 · 仅修正未定位价值</option>
+        <option value="residual">小网络 · 整箱残差</option>
+        <option value="recorded">当时记录的 P50</option>
+      </select></label>
+      <label>终拍前最后观测轮<select id="round"><option value="all">全部轮次</option></select></label>
+      <label>起始时间<select id="from"><option value="">最早一局</option></select></label>
+      <label>截止时间<select id="to"><option value="">最近一局</option></select></label>
+      <label>命中允许误差<select id="tol">
+        <option value=".1">±10%</option><option value=".2" selected>±20%</option><option value=".3">±30%</option>
+      </select></label>
+    </div>
+    <p id="note"></p>
+    <div class="line"><p id="sample" aria-live="polite"></p><button id="reset">重置筛选</button></div>
+  </section>
+  <div class="stats">
+    <div class="stat"><p>数学 P50 · 平均绝对误差</p><strong id="math"></strong><small id="baseRate"></small></div>
+    <div class="stat"><p>对照方法 · 平均绝对误差</p><strong id="other"></strong><small id="rate"></small></div>
+    <div class="stat"><p>平均误差减少</p><strong id="gain"></strong><small id="wins"></small></div>
+    <div class="stat"><p>数学 P10–P90 覆盖率</p><strong id="coverage"></strong><small id="interval"></small></div>
+  </div>
+  <section>
+    <div class="line"><h2>逐局比较 · 万币</h2>
+      <div><button id="values" aria-pressed="true">箱值与预测</button> <button id="errors" aria-pressed="false">绝对误差</button></div>
+    </div>
+    <div class="legend"><span>数学 P50</span><span id="choice"></span><span id="actual">实际箱值</span></div>
+    <div class="scroll"><div id="plot" aria-label="按时间从早到晚"></div></div>
+    <p id="detail"></p>
+  </section>
+  <section>
+    <div class="line"><h2>方法对照 · 平均绝对误差，万币</h2><small>越小越好。点击方法可切换上图</small></div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>方法</th><th>可比较局数</th><th>同组数学 P50</th><th>对照方法</th><th>误差减少</th><th>更准 / 更差 / 持平</th></tr></thead>
+        <tbody id="methods"></tbody>
+      </table>
+    </div>
+    <p>每行只用该方法有预测的对局。请在同一行比较，尤其注意两种本地网络只在积累了 5 局已核验棋盘后开始评估。轮次倍率是探索性对照，整箱倍率可能重复计算线索影响。</p>
+  </section>
+  <section>
+    <div class="line"><h2>对局明细 · 万币</h2><small>正数表示误差减少，负数表示误差增加</small></div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>序号 / 时间</th><th>末轮</th><th>定位格数</th><th>有效样本</th><th>实际箱值</th>
+          <th>数学 P50</th><th>数学误差</th><th>对照预测</th><th>对照误差</th><th>误差减少</th><th>命中</th><th>未定位 · 估算</th><th>未定位 · 事后</th>
+        </tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p>“末轮”指终拍前最后观测到的轮次，可能受缺帧影响。有效样本反映模拟权重的集中度。未定位部分指没有完整轮廓的物品，含只有局部提示的物品。拍前用模拟组合中的图鉴金额占比估算这部分价值，事后用结算箱值与棋盘反推，空白表示没有合格标签。</p>
+  </section>
+  <footer>每局只计一次。命中表示绝对误差不超过实际箱值的选定比例。各方法可评估的局数不同，切换时数学基线也会同步重算。样本有限，尚未用未来独立对局验证。</footer>
+</main>
+<script type="application/json" id="study">__STUDY_DATA__</script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const study = JSON.parse($('study').textContent);
+const data = study.rows.slice().sort((a,b) => a.time.localeCompare(b.time));
+const finite = Number.isFinite;
+const money = x => (x/10000).toFixed(2);
+const signed = x => (x > 0 ? '+' : '') + money(x);
+const rate = (x,n) => n ? (x*100/n).toFixed(1)+'%' : '—';
+const color = x => x>0 ? 'good' : x<0 ? 'bad' : '';
+const reference = '同场外部数据共 '+study.reference_n+' 局，代理人与本地对局不同。';
+const notes = {
+  weighted: reference+'小网络根据终拍前观测轮次调整数学候选的权重，再取中位数。',
+  scaled: reference+'当前数学 P50 乘以该轮次的外部平均箱值与全体平均箱值之比。可能与已知总价冲突，仅作对照。',
+  scaled_part: reference+'按模拟候选中未定位物品的图鉴价值占比估算这部分价值，仅对它应用外部轮次倍率。',
+  recorded: '对比当时记录的终拍 P50 与当前版本重算的同一画面。'
+};
+const training = '两种修正都从已有 5 局核验棋盘后开始，只用此前的合格对局训练，混合 25% 并限制在数学 P10–P90 内。';
+notes.partial = '只修正未定位物品的价值。'+training;
+notes.residual = '学习实际箱值与数学 P50 的差额。'+training;
+const roundName = x => finite(x) ? '第 '+x+' 轮' : '未知';
+for (const r of [...new Set(data.map(x=>x.round))].sort((a,b)=>(a??9)-(b??9))) {
+  $('round').add(new Option(roundName(r),String(r)));
+}
+const stamp = x => x.time.slice(5);
+data.forEach((x,i) => ['from','to'].forEach(k => $(k).add(new Option(stamp(x),String(i)))));
+let errors = false;
+function add(parent,tag,content,cls) {
+  const item = document.createElement(tag);
+  if (content != null) item.textContent = content;
+  if (cls) item.className = cls;
+  parent.appendChild(item);
+  return item;
+}
+function render() {
+  const key = $('method').value, tol = +$('tol').value;
+  const from = +$('from').value, to = $('to').value === '' ? data.length-1 : +$('to').value;
+  const round = $('round').value;
+  const filtered = data.filter((x,i)=> i>=from && i<=to && (round==='all'||String(x.round)===round));
+  const methods = $('methods');
+  methods.replaceChildren();
+  for (const option of $('method').options) {
+    const method = option.value;
+    const matched = filtered.filter(x=>finite(x[method])&&finite(x.math)&&x.actual>0);
+    const size = matched.length;
+    const tr = add(methods,'tr',null,method===key ? 'on' : '');
+    const button = add(add(tr,'td'),'button',option.textContent);
+    button.setAttribute('aria-pressed',String(method===key));
+    button.onclick = ()=>{ $('method').value=method;render();$('method').focus(); };
+    add(tr,'td',size);
+    if (!size) { for (let i=0;i<4;i++) add(tr,'td','—'); continue; }
+    const err = (x,m)=>Math.abs(x[m]-x.actual);
+    const mae = m=>matched.reduce((a,x)=>a+err(x,m),0)/size;
+    const gain = mae('math')-mae(method);
+    const better = matched.filter(x=>err(x,method)<err(x,'math')).length;
+    const worse = matched.filter(x=>err(x,method)>err(x,'math')).length;
+    add(tr,'td',money(mae('math')));
+    add(tr,'td',money(mae(method)));
+    add(tr,'td',signed(gain),color(gain));
+    add(tr,'td',[better,worse,size-better-worse].join(' / '));
+  }
+  const rows = filtered.filter(x=>[x.math,x[key],x.actual].every(finite) && x.actual>0).map(x=>{
+    const a = Math.abs(x.math-x.actual), b = Math.abs(x[key]-x.actual);
+    return {...x,estimate:x[key],a,b,gain:a-b,hit:b<=tol*x.actual};
+  });
+  const n = rows.length, count = f => rows.filter(f).length;
+  const mean = k => rows.reduce((total,x)=>total+x[k],0)/n;
+  const covered = count(x=>finite(x.low)&&finite(x.high)&&x.low<=x.actual&&x.actual<=x.high);
+  const intervals = count(x=>finite(x.low)&&finite(x.high));
+  const hits = count(x=>x.hit), baseHits = count(x=>x.a<=tol*x.actual);
+  $('choice').textContent = $('method').selectedOptions[0].textContent;
+  $('note').textContent = notes[key];
+  $('sample').textContent = '共 '+data.length+' 局 · 筛选 '+filtered.length+' 局 · 双方可比较 '+n+' 局';
+  $('math').textContent = n ? money(mean('a'))+' 万' : '—';
+  $('other').textContent = n ? money(mean('b'))+' 万' : '—';
+  $('gain').textContent = n ? signed(mean('gain'))+' 万' : '—';
+  $('gain').className = n ? color(mean('gain')) : '';
+  $('baseRate').textContent = n ? '命中 '+baseHits+'/'+n+' 局 · '+rate(baseHits,n) : '暂无结果';
+  $('rate').textContent = n ? '命中 '+hits+'/'+n+' 局 · '+rate(hits,n) : '暂无结果';
+  $('wins').textContent = n ? count(x=>x.gain>0)+' 局更准 · '+count(x=>x.gain<0)+' 局更差 · '+count(x=>x.gain===0)+' 局持平' : '暂无结果';
+  $('coverage').textContent = rate(covered,intervals);
+  $('interval').textContent = intervals ? '实际箱值落在区间内 '+covered+'/'+intervals+' 局' : '暂无区间';
+  $('actual').hidden = errors;
+  $('values').setAttribute('aria-pressed',String(!errors));
+  $('errors').setAttribute('aria-pressed',String(errors));
+  const chart = $('plot'), table = $('rows');
+  chart.replaceChildren(); table.replaceChildren();
+  chart.style.minWidth = 48+n*38+'px';
+  chart.hidden = !n;
+  if (!n) {
+    $('detail').textContent = '当前筛选下没有可比较的预测，请调整时间、轮次或方法。';
+    return;
+  }
+  const peak = rows.reduce((max,x)=>errors ? Math.max(max,x.a,x.b) : Math.max(max,x.math,x.estimate,x.actual),1);
+  const step = peak>2000000 ? 1000000 : 100000;
+  const max = Math.ceil(peak/step)*step;
+  for (let i=0;i<=2;i++) {
+    const tick = add(chart,'div',null,'tick');
+    tick.style.bottom = (29+i*81.5)+'px';
+    add(tick,'b',max*i/20000);
+  }
+  let last;
+  rows.forEach((x,i)=>{
+    const summary = (i+1)+' · '+stamp(x)+' · '+roundName(x.round)+'　实际 '+money(x.actual)+
+      '　数学 '+money(x.math)+'　对照 '+money(x.estimate)+'　误差减少 '+signed(x.gain)+' 万币';
+    const col = add(chart,'button',null,'column');
+    col.setAttribute('aria-label',summary);
+    add(col,'i',null,'base').style.height = (errors ? x.a : x.math)*100/max+'%';
+    add(col,'i',null,'candidate').style.height = (errors ? x.b : x.estimate)*100/max+'%';
+    if (!errors) add(col,'em').style.bottom = x.actual*100/max+'%';
+    add(col,'span',i+1);
+    const tr = add(table,'tr');
+    const hidden = Array.isArray(x.hidden) && x.hidden.length===2 && x.hidden.every(finite)
+      ? [...new Set(x.hidden.map(money))].join(' – ') : '—';
+    const cells = [(i+1)+' · '+stamp(x),roundName(x.round),x.cells??'—',x.ess??'—',money(x.actual),
+      money(x.math),money(x.a),money(x.estimate),money(x.b),signed(x.gain),x.hit?'是':'否',
+      finite(x.math_hidden_proxy)?money(x.math_hidden_proxy):'—',hidden];
+    cells.forEach((v,j)=>add(tr,'td',v,j===9 ? color(x.gain) : j===10 && x.hit ? 'good' : ''));
+    function focus() {
+      if (last) last.forEach(e=>e.classList.remove('on'));
+      last = [tr,col];
+      last.forEach(e=>e.classList.add('on'));
+      $('detail').textContent = summary;
+    }
+    col.onclick = col.onmouseenter = col.onfocus = tr.onmouseenter = tr.onclick = focus;
+    if (i===0) focus();
+  });
+}
+for (const s of document.querySelectorAll('select')) s.onchange = function() {
+  if ($('to').value!=='' && +$('from').value>+$('to').value) {
+    if (s.id==='from') $('to').value = '';
+    else $('from').value = '';
+  }
+  render();
+};
+$('errors').onclick = ()=>{errors=true;render()};
+$('values').onclick = ()=>{errors=false;render()};
+$('reset').onclick = ()=>{
+  for (const s of document.querySelectorAll('select')) s.selectedIndex = s.id==='tol' ? 1 : 0;
+  errors=false; render();
+};
+render();
+</script>
+</html>

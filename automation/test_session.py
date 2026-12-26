@@ -451,7 +451,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_interactive_defaults_and_explicit_flows(self):
         import start_collect
-        from panel_settings import Settings
+        from ui.settings import Settings
 
         for flow, auto_match, convert in [("", False, False), ("1", False, False),
                                           ("2", True, True), ("3", True, False)]:

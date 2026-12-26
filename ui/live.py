@@ -6,12 +6,12 @@ from auction.bidding import selected_quantile
 from auction.receipts import verified_bid
 from auction.rush import PHASES
 from auction.tail_signal import note as tail_note
-from panel_history import calibrated_interval
-from panel_live_clues import LiveClues, public_hint
-from panel_live_rush import LiveRush
-from panel_views import (bid_cap_label, bid_mode_summary, estimate_band, final_hint, money,
+from ui.history import calibrated_interval
+from ui.live_clues import LiveClues, public_hint
+from ui.live_rush import LiveRush
+from ui.views import (bid_cap_label, bid_mode_summary, cnn_lines, compact_values, estimate_band, final_hint, money,
                          percent, public_bid_summary, rival_figure, terminal_note, warning_lines)
-from panel_widgets import CardGroup, LiveLabel, Page, box, line, row
+from ui.widgets import CardGroup, LiveLabel, Page, box, line, row
 
 
 def _field(ui, stack, **style):
@@ -55,11 +55,11 @@ class FinalReadout(CardGroup):
 class Forecast(CardGroup):
     def __init__(self, ui):
         super().__init__()
-        stack = self.card(ui.title("AI 预测"), ui.badge("Beta  ·  仅供参考", "blue", "sky"))
+        stack = self.card(ui.title("AI 预测"), ui.badge("Beta  ·  整箱 P50 已含隐藏价值", "blue", "sky"))
         stack.setSpacing(5)
         self.fields = []
-        for i in range(4):
-            if i == 2:
+        for i in range(6):
+            if i == 4:
                 stack.addWidget(line())
             name = ui.text("", wrap=False)
             name.setFixedWidth(92)
@@ -67,16 +67,28 @@ class Forecast(CardGroup):
             value = LiveLabel(ui, size=15, bold=True, align=Qt.AlignRight)
             stack.addLayout(row(name, (note, 3), (value, 2)))
             self.fields.append((name, note, value))
+            if i == 3:
+                self.structure = _field(ui, stack, size=12, color="blue", bold=True)
+                self.rates = _field(ui, stack, size=12, color="muted")
         self.terminal = _field(ui, stack, size=12, color="blue", bold=True)
         self.notes = _field(ui, stack, lines=2, size=12, color="muted")
 
     def refresh(self, ui, beta):
         entries, notes = ui.beta_info(beta)
-        for (name, note, amount), (title, text, figure, tooltip) in zip(self.fields, entries):
+        padded = entries[:-2] + [None]*(len(self.fields)-len(entries)) + entries[-2:]
+        for (name, note, amount), entry in zip(self.fields, padded):
+            for widget in (name, note, amount):
+                widget.setVisible(entry is not None)
+            title, text, figure, tooltip = entry or ('', '', '', '')
             name.setText(title)
             name.setToolTip(tooltip)
             note.set_value(text, tooltip=tooltip)
-            amount.set_value(figure, "muted" if figure == "—" else "blue", tooltip)
+            tone = "ink" if title.startswith("已见") else "blue"
+            amount.set_value(figure, "muted" if figure == "—" else tone, tooltip)
+        board, rates, tip = cnn_lines(beta)
+        for label, text in ((self.structure, board), (self.rates, rates)):
+            label.setVisible(bool(text))
+            label.set_value(text, tooltip=tip)
         ref = terminal_note(beta.get("terminal"))
         self.terminal.setVisible(bool(ref))
         self.terminal.set_value(ref)
@@ -119,7 +131,13 @@ class LivePage(Page):
             self.phase_layout = head
             self.calibrated = _field(ui, head, size=12, color="blue")
             self.band = _field(ui, head, size=12, color="muted")
-            self.hidden = _field(ui, head, size=12, color="blue", bold=True)
+            self.values = []
+            for i in range(4):
+                title = LiveLabel(ui, size=12, bold=i >= 2)
+                amount = LiveLabel(ui, size=12, bold=True, color="blue", align=Qt.AlignRight)
+                head.addLayout(row((title, 3), (amount, 2)))
+                self.values.append((title, amount))
+            self.structure = _field(ui, head, size=12, color="blue")
             self.rival = _field(ui, head, size=12, color="muted")
             self.terminal = _field(ui, head, size=12, color="blue")
         else:
@@ -288,11 +306,17 @@ class LivePage(Page):
             self.band.set_value("算术锁价")
         else:
             self.band.set_value(f"模拟 P10 – P90     {money(r.get('low'))}  –  {money(r.get('high'))}")
-        count = money(beta.get("hidden_count", {}).get("estimate"))
-        value = money(beta.get("hidden_value", {}).get("estimate"))
         rival = rival_figure(beta.get("opponent", {}))
         rate = percent(beta.get("confidence", {}).get("rate"))
-        self.hidden.set_value(f"AI Beta   隐藏 {count} 件  ·  {value}")
+        values = compact_values(beta)
+        for i, (title, amount) in enumerate(self.values):
+            caption, number, tip = values[i] if i < len(values) else ('', '', '')
+            for label, text in ((title, caption), (amount, number)):
+                label.setVisible(bool(text))
+                label.set_value(text, tooltip=tip)
+        board, _, tip = cnn_lines(beta)
+        self.structure.setVisible(bool(board))
+        self.structure.set_value(board, tooltip=tip)
         self.rival.set_value(f"对手最高价 {rival}   ·   误差 ≤ 20% 的概率 {rate}")
         ref = terminal_note(beta.get("terminal"))
         combined = (r.get("refined") or {}).get("median")

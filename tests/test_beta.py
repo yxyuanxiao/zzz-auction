@@ -11,7 +11,7 @@ from auction.collection import Collector, snapshot
 from auction.hidden_beta import FIELDS, features, fit
 from automation.session import Match
 from automation.test_session import final, purchase, stable
-from beta_train import build
+from tools.beta_train import build
 
 
 ROOM = 50_000
@@ -65,11 +65,15 @@ class BetaTests(TestCase):
                  items=[dict(price=90000)])
         result = predict(s, beta=self.trained())
         self.assertEqual(result["mode"], "算术锁价")
+        split = result['beta']['breakdown']
+        self.assertEqual((split['priced_count'], split['priced_value'], split['total']), (1, 90000, 180000))
         for item, value in zip(FIELDS, (1, 90_000)):
             self.assertEqual(result["beta"][item]["status"], "exact")
             self.assertEqual(result["beta"][item]["estimate"], value)
         full = predict(dict(s, items=s["items"]*2), beta=self.empty)["beta"]
         self.assertEqual([full[k]["estimate"] for k in FIELDS], [0, 0])
+        self.assertEqual(full['breakdown']['priced_value'], 180000)
+        self.assertEqual(full['breakdown']['total'], 180000)
 
     def test_whole_price_does_not_identify_hidden_value(self):
         s = dict(STATE, known={"8002":35278.57, "cells":112}, items=[dict(q="S")])
@@ -77,12 +81,46 @@ class BetaTests(TestCase):
         self.assertEqual(r["median"], 3_951_200)
         self.assertIsNone(r["beta"]["hidden_value"]["estimate"])
         self.assertIsNone(r["beta"]["confidence"]["rate"])
+        self.assertIsNone(r['beta']['breakdown']['unpriced_value'])
+        self.assertIsNone(r['beta']['breakdown']['total'])
+
+    def test_visible_values_from_paired_draws_are_independent_of_hidden_correction(self):
+        import numpy as np
+        from auction.hidden_beta import value_breakdown
+        from auction.evidence import Evidence
+        s = dict(STATE, items=[dict(id=4150001), dict(q='A')])
+        parts = dict(box_values=np.array([620000, 1130000, 1140000]),
+                     hidden_value=np.array([500000, 950000, 1000000]))
+        result = dict(mode='约束采样', median=1130000)
+        heads = dict(hidden_value=dict(estimate=890000))
+        split = value_breakdown(s, result, Evidence(s), parts, heads)
+        # Visible draws are 120k, 180k, 140k. Their median excludes 90k already priced.
+        self.assertEqual(split, dict(priced_count=1, priced_value=90000, unpriced_count=1,
+                                     unpriced_value=50000, total=1030000, locked=False))
+        warned = value_breakdown(s, dict(result, warnings=['读数冲突']), Evidence(s), parts, heads)
+        self.assertIsNone(warned['total'])
+        self.assertIsNone(warned['unpriced_value'])
+        self.assertEqual(warned['priced_value'], 90000)
+
+    def test_later_warning_drops_estimate_without_changing_recorded_values(self):
+        s = dict(STATE, items=[dict(id=4150001), dict(q='A')])
+        result = predict(s, samples=512, beta=self.empty)
+        beta = result['beta']
+        split = beta['breakdown']
+        self.assertEqual(split['total'], 90000+split['unpriced_value']+beta['hidden_value']['estimate'])
+        self.assertNotIn('box_values', json.dumps(beta))
+        refreshed = self.empty.refresh(s, dict(result, warnings=['冲突']), beta)
+        self.assertIsNone(refreshed['breakdown']['total'])
+        self.assertIsNotNone(split['total'])
+        self.assertIn('分项合计', summary(beta))
 
     def test_dashed_cells_do_not_count_as_seen(self):
         s = dict(STATE, known={"8201":35}, items=[dict(x=1, y=1, w=1, h=2, price=90000)],
                  partial=[dict(x=4, y=3, q="S")])
         r = predict(s, samples=512, beta=self.empty)
         self.assertEqual(r["beta"]["hidden_count"]["estimate"], 34)
+        self.assertEqual(r['beta']['breakdown']['priced_count'], 1)
+        self.assertEqual(r['beta']['breakdown']['unpriced_count'], 0)
         self.assertLessEqual(r["beta"]["hidden_value"]["estimate"], r["median"] - 90000)
 
     def test_no_cross_profile_or_archive_dependency(self):
@@ -102,7 +140,7 @@ class BetaTests(TestCase):
     def test_training_respects_loader_byte_limit_and_preserves_previous_model(self):
         archive = self.path.with_name("matches.jsonl")
         hidden = {"hidden_count": {"support": 8}}
-        with patch("beta_train.train", return_value=hidden), patch("builtins.print"):
+        with patch("tools.beta_train.train", return_value=hidden), patch("builtins.print"):
             build(archive, ROOM, ROLE, self.path)
             size = self.path.stat().st_size
             with patch("auction.beta.MAX_MODEL_BYTES", size):

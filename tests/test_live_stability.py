@@ -9,10 +9,10 @@ from unittest.mock import patch
 from PySide6.QtCore import QPoint
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
-from assistant_ui import Assistant
-from panel_board import Board
-from panel_distribution import ValueDistribution
-from panel_settings import Settings, save_settings
+from ui.window import Assistant
+from ui.board import Board
+from ui.distribution import ValueDistribution
+from ui.settings import Settings, save_settings
 from tests.test_assistant_ui import FakeRunner, snap
 
 

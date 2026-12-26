@@ -15,7 +15,7 @@ from automation.desktop import Desktop
 from automation.status import Monitor
 from automation.test_session import purchase, final
 from automation.vision import ScreenReader
-from panel_runner import Runner
+from ui.runner import Runner
 
 
 class FastAbort(Event):
@@ -90,7 +90,7 @@ class RunnerTests(unittest.TestCase):
         self.desk.click.assert_not_called()
 
     def test_configured_normal_quantile_reaches_live_click_and_panel_row(self):
-        from panel_settings import Settings
+        from ui.settings import Settings
         self.args = Settings(play=True, record=False, max_bid=4000000, normal_bid="p37.5").to_args()
         self.args.foreground_only = True
         self.result.update(p25=1350000, p37_5=1650000, bid_cap=1250000)

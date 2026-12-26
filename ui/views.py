@@ -4,16 +4,17 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QComboBox, QLabel
 
 from auction.boards import load_crop
+from auction.beta import board_note
 from auction.dividends import received
 from auction.bidding import DEFAULT_NORMAL_BID, NORMAL_BID_FIELDS, NORMAL_BIDS, next_quote, selected_quantile
 from auction.metadata import CLUES
 from auction.receipts import verified_bid
 from auction.rush import VERDICTS
 from auction.tail_signal import note as tail_note
-from panel_board import Board
-from panel_distribution import add_distribution
-from panel_history import calibrated_interval, calibration_note, summarize
-from panel_widgets import Chart, Page, box, button, label, line, row
+from ui.board import Board
+from ui.distribution import add_distribution
+from ui.history import calibrated_interval, calibration_note, summarize
+from ui.widgets import Chart, Page, box, button, label, line, row
 
 
 def money(n, signed=False):
@@ -38,6 +39,85 @@ def terminal_note(ref):
 
 def percent(n):
     return f"{n:.0%}" if type(n) in (int, float) and 0 <= n <= 1 else "—"
+
+
+def cnn_lines(data):
+    detail = board_note(data)
+    if not detail:
+        return '', '', ''
+    board = data['board_cnn']
+    active = board.get('used') or []
+    amount = board.get('threshold')
+    threshold = f"{amount//10000} 万" if type(amount) is int and amount % 10000 == 0 else money(amount)
+    rates = (f"至少 1 件隐藏 Z  {percent(board.get('p_z'))}  ·  "
+             f"隐藏价值 ≥ {threshold}  {percent(board.get('p_high'))}")
+    labels = {'count':'件数', 'cells':'占格', 'A':'A', 'S':'S', 'Z':'Z', 'value':'价值',
+              'p_z':'隐藏 Z 概率', 'p_high':'高价值概率'}
+    applied = '、'.join(v for k,v in labels.items() if k in active)
+    source = {'specialist': '件数来自专用 CNN 和本机残差校正。', 'joint': '件数来自多任务 CNN 和本机残差校正。'}
+    tip = (f"{detail}\n{rates}\n"
+           "只列出 A、S、Z 的预计隐藏件数。空余格指箱内没有藏品的格子。"
+           "概率统计所有相容模拟，可能与单个代表组合不同。\n"
+           + source.get(board.get('count_source'), '')
+           + (f"CNN 参与校正{applied}。其余项目保留原估计。" if applied else "本轮沿用数学估计。")
+           + "仅供参考，不参与出价。")
+    return detail, rates, tip
+
+
+def value_rows(data):
+    """Name each disjoint group once. Comparisons with earlier models live in the tooltip."""
+    count, value = data.get('hidden_count', {}), data.get('hidden_value', {})
+    n = count.get('estimate')
+    exact = count.get('status') == 'exact'
+    qty = ('件数未知' if n is None else ('已确认 ' if exact else '预计 ') + money(n) + ' 件')
+    if value.get('math_warning'):
+        qty += ' · 请核对'
+
+    def amount(v, fixed=False):
+        return ('≈ ' if not fixed and type(v) is int else '') + money(v)
+
+    tips = ['隐藏藏品指实线轮廓外的物品。右侧为这些物品的合计价值，整箱 P50 已包含它们。']
+    for title, head, unit in (('件数', count, ' 件'), ('价值', value, '')):
+        reason = head.get('reason', '')
+        if head.get('status') == 'exact' or head.get('estimate') is None:
+            tips.append(f"{title}  {reason or '暂无可靠读数'}")
+            continue
+        if head.get('math_warning'):
+            reason = '估价有警告，仅用数学估计'
+        info = [reason] if reason else []
+        if head.get('base') is not None:
+            info.append('数学初估 ' + money(head['base']) + unit)
+        if 'before_cnn' in head:
+            info.append('CNN 校正前 ' + money(head['before_cnn']) + unit)
+        if head.get('low') is not None and head.get('high') is not None:
+            info.append(f"模拟 P10–P90  {money(head['low'])}–{money(head['high'])}{unit}")
+        tips.append(title + '  ' + '。'.join(info))
+    hidden = ('隐藏藏品', qty, amount(value.get('estimate'), value.get('status') == 'exact'),
+              '\n'.join(tips))
+    split = data.get('breakdown')
+    if not split:
+        return [hidden]
+    priced = split.get('priced_count')
+    rest = split.get('unpriced_count')
+    known = ('已见 · 已定价', money(priced) + ' 件', money(split.get('priced_value')),
+             '已读到单价或能由图鉴和线索唯一确定单价的实线藏品。这里只合计这些已确定的价格。')
+    unknown = ('已见 · 未定价', money(rest) + ' 件', amount(split.get('unpriced_value'), not rest),
+               '已有实线轮廓，单价仍不确定。取模拟中这部分合计价值的中位数。无法可靠拆分时显示横线。')
+    note = '整箱已锁价' if split.get('locked') else '分别估算，仅供对照'
+    total = ('分项合计', note if split.get('total') is not None else '暂无法可靠合计',
+             amount(split.get('total'), split.get('locked')),
+             '已定价合计 + 已见未定价估值 + 隐藏估值。各项分别估算，合计可能与整箱 P50 不同。'
+             '两者无需相加，分项合计不参与出价。')
+    return [known, unknown, hidden, total]
+
+
+def compact_values(data):
+    rows = value_rows(data)
+    if len(rows) == 1:
+        _, qty, value, tip = rows[0]
+        return [(f"AI Beta   隐藏 {qty} · P50 已含", value, tip)]
+    return [(f"{name}   {qty}", value, tip) for name, qty, value, tip in rows[:-1]] + [
+        ("分项合计  ·  无需加到 P50", rows[-1][2], rows[-1][3])]
 
 
 def outcome(end):
@@ -311,11 +391,17 @@ class Views:
                 for k in ("hidden_count", "hidden_value", "opponent", "confidence")):
             return
         title = "拍前 AI 预测" if historic else "AI 预测"
-        stack = page.card(self.title(title), self.badge("Beta  ·  仅供参考", "blue", "sky"))
+        stack = page.card(self.title(title), self.badge("Beta  ·  整箱 P50 已含隐藏价值", "blue", "sky"))
         stack.setSpacing(7)
         entries, notes = self.beta_info(data)
         for i, (name, note, figure, tooltip) in enumerate(entries):
-            if i == 2:
+            if i == len(entries)-2:
+                board, rates, tip = cnn_lines(data)
+                if board:
+                    for text in (board, rates):
+                        label = self.text(text, "blue", 12)
+                        label.setToolTip(tip)
+                        stack.addWidget(label)
                 stack.addWidget(line())
             title = self.text(name, "ink", 13, wrap=False)
             title.setFixedWidth(88)
@@ -333,20 +419,7 @@ class Views:
     def beta_info(data):
         count, value = data.get("hidden_count", {}), data.get("hidden_value", {})
         rival, confidence = data.get("opponent", {}), data.get("confidence", {})
-        entries, notes = [], []
-        for name, head, unit in (("隐藏藏品数量", count, " 件"), ("隐藏价值", value, "")):
-            n = head.get("estimate")
-            note = head.get("reason", "数据不足")
-            tip = "实线轮廓外的藏品，虚线格不单独计件。" + note
-            if head.get("status") == "exact":
-                note = "已由线索确定"
-            elif n is not None:
-                note = ("数学 " + money(head.get("base")) + unit if head.get("support")
-                        else "仅数学，暂无模型")
-                if head.get("math_warning"):
-                    note = "估价有警告，仅数学"
-                tip += f"。模拟 P10 – P90  {money(head.get('low'))} – {money(head.get('high'))}{unit}"
-            entries.append((name, note, money(n) + unit if n is not None else "—", tip))
+        entries, notes = value_rows(data), []
         pressure = rival.get("pressure")
         rival_bid = rival.get("rival_bid")
         opponent_note = (f"触及上限概率 {percent(pressure)}" if pressure is not None
@@ -386,18 +459,24 @@ class Views:
             details.append(f"典型误差 {confidence['error']:.0%}")
         if details:
             notes.append(("  ·  ".join(details) + "。不参与出价。", "muted"))
-        if value.get("support"):
-            notes.append(("整箱已含隐藏藏品，请勿重复相加。小样本优先看数学值。", "accent"))
         return entries, notes
 
     def compact_beta(self, stack, data):
         if not isinstance(data, dict):
             return
-        count = money(data.get("hidden_count", {}).get("estimate"))
-        value = money(data.get("hidden_value", {}).get("estimate"))
         rival = rival_figure(data.get("opponent", {}))
         rate = percent(data.get("confidence", {}).get("rate"))
-        stack.addWidget(self.text(f"AI Beta   隐藏 {count} 件  ·  {value}", "blue", 12, True))
+        for text, amount, tip in compact_values(data):
+            caption = self.text(text, "ink", 12)
+            figure = self.text(amount, "blue", 12, True)
+            caption.setToolTip(tip)
+            figure.setToolTip(tip)
+            stack.addLayout(row(caption, None, figure))
+        board, _, tip = cnn_lines(data)
+        if board:
+            widget = self.tip(board, "blue")
+            widget.setToolTip(tip)
+            stack.addWidget(widget)
         if ref := terminal_note(data.get("terminal")):
             stack.addWidget(self.tip(ref, "blue"))
         stack.addWidget(self.tip(f"对手最高价 {rival}   ·   误差 ≤ 20% 的概率 {rate}"))

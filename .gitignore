@@ -10,7 +10,7 @@
 *.onnx
 *.npz
 
-# Keep only the published, fixed baselines used by replay.py and --ai.
+# Keep only the published, fixed baselines used by tools.replay and --ai.
 /reports/*
 !/reports/v1/
 !/reports/v2/

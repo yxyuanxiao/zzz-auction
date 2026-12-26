@@ -5,9 +5,9 @@ from unittest.mock import patch
 
 from PySide6.QtWidgets import QApplication, QLabel
 
-from panel_live_rush import LiveRush
-from panel_views import Views
-from panel_widgets import LIGHT, box, style
+from ui.live_rush import LiveRush
+from ui.views import Views
+from ui.widgets import LIGHT, box, style
 
 
 class LiveRushTests(TestCase):

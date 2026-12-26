@@ -7,7 +7,7 @@ import numpy as np
 from auction.catalog import MASK, V
 from auction.evidence import Evidence
 from auction.price_support import _support, deduce
-from constraint_study import grade_bounds
+from studies.constraint_study import grade_bounds
 
 
 class PriceSupportTests(unittest.TestCase):

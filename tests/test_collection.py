@@ -59,7 +59,7 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(self.read('quality')[0]['reason'],'用户停止')
 
     def test_bid_strategy_survives_panel_and_history_without_changing_labels(self):
-        from panel_history import recent_matches, summarize
+        from ui.history import recent_matches, summarize
         state = dict(self.state, round=5, options=[])
         result = dict(self.result, p25=1850000, p37_5=2200000, normal_bid='p37.5', bid_cap=2000000)
         live = Collector(True,persist=False)('live',state,result,stage='最终拍卖')
